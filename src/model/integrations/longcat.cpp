@@ -1,4 +1,4 @@
-#include "conditioning/conditioner.hpp"
+#include "conditioning/llm_conditioner.h"
 #include "model/diffusion/flux.hpp"
 #include "model_definition.h"
 #include "pipeline/model_builders.h"
@@ -11,7 +11,6 @@ static bool build_longcat(const sd::model_builders::Context& ctx, const Tokenize
     result.conditioner             = std::make_shared<LLMEmbedder>(ctx.backends.runtime_backend(SDBackendModule::TE),
                                                                    tensor_storage_map,
                                                                    version,
-                                                                   "",
                                                                    true,
                                                                    weight_manager,
                                                                    tokenizers);

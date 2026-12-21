@@ -14,7 +14,8 @@ see `CONTRIBUTING.md`.
 
 Before analyzing or modifying the repository:
 
-1. Read this file.
+1. Read this file. If `AGENTS.local.md` exists in the repository root, read
+   and follow its additional instructions for this checkout.
 2. Use `rg` / `rg --files` or directory listing commands to confirm the current
    tree before relying on a path.
 3. Start from `src/` and relevant `docs/` for runtime behavior.
@@ -57,6 +58,8 @@ Current source layout includes:
   serialization helpers.
 * `src/runtime/` - sampling, denoising, guidance, caching, preprocessing, and
   runtime execution helpers.
+* `src/weights/` - weight residency state and reclaim decisions. See the
+  [weight residency internals](docs/development/weights.md).
 * `src/tokenizers/` - tokenizer implementations.
 * `src/conditioning/` - conditioning and prompt-related implementation.
 * `src/extensions/` - optional feature extensions.

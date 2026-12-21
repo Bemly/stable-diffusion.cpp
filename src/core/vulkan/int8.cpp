@@ -4,40 +4,69 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+#include "core/ggml_extend_backend.h"
 #include "core/ggml_extensions.h"
+#include "decode_w4a8.h"
 #include "ggml-ext-vulkan.h"
 #include "modulate_convrot.h"
+#include "mul_mat_i8_residual_cm1_amd.h"
 #include "mul_mat_i8_residual_cm2.h"
+#include "mul_mat_i8_swiglu_cm1_amd.h"
+#include "mul_mat_i8_swiglu_split_cm1_amd.h"
 #include "mul_mat_i8_swiglu_split_cm2.h"
 #include "mul_mat_i8_tensorwise.h"
 #include "mul_mat_i8_tensorwise_cm1.h"
+#include "mul_mat_i8_tensorwise_cm1_amd.h"
 #include "mul_mat_i8_tensorwise_cm2.h"
 #include "mul_mat_w4a4_convrot.h"
+#include "mul_mat_w4a4_convrot_cm1_amd.h"
 #include "mul_mat_w4a4_convrot_cm2.h"
 #include "mul_mat_w4a4_convrot_decode_cm2.h"
-#include "mul_mat_w4a8_convrot.h"
-#include "mul_mat_w4a8_convrot_cm2.h"
 #include "quantize_i8_convrot.h"
 #include "quantize_i8_convrot_h64.h"
 #include "quantize_i8_convrot_register.h"
 #include "quantize_i8_convrot_subgroup.h"
+#include "quantize_i8_rowwise.h"
+#include "quantize_i8_rowwise_subgroup.h"
+#include "requantize_q2_k.h"
+#include "requantize_q2_k_subgroup.h"
+#include "requantize_q3_k.h"
+#include "requantize_q3_k_subgroup.h"
+#include "requantize_q4_0.h"
+#include "requantize_q4_1.h"
+#include "requantize_q4_k.h"
+#include "requantize_q4_k_subgroup.h"
+#include "requantize_q5_0.h"
+#include "requantize_q5_1.h"
+#include "requantize_q5_k.h"
+#include "requantize_q5_k_subgroup.h"
+#include "requantize_q6_k.h"
+#include "requantize_q6_k_subgroup.h"
+#include "requantize_q8.h"
+#include "requantize_q8_k.h"
+#include "requantize_q8_register.h"
+#include "requantize_q8_subgroup.h"
 #include "rms_modulate_convrot.h"
 #include "sigmoid_quantize_i8_convrot_6144.h"
+#include "sigmoid_quantize_i8_rowwise_6144.h"
 #include "swiglu_quantize_i8_convrot.h"
 #include "swiglu_quantize_i8_convrot_16384.h"
+#include "swiglu_quantize_i8_rowwise.h"
+#include "swiglu_quantize_i8_rowwise_16384.h"
 
 namespace sd_vulkan_i8 {
     // Keep these budgets in sync with the cooperative matrix shader tile layouts.
+    static constexpr uint32_t i8_cm1_amd_shared(uint32_t vectors, bool swiglu = false) {
+        return 2 * 128 * (vectors + 1) * 16 + (swiglu ? 2 : 1) * 4 * 256 * 4;
+    }
     static constexpr uint32_t w4a4_shared       = 2 * (64 + 64) * (64 / 4 + 4) * 4;
     static constexpr uint32_t w4a4_large_shared = 2 * (64 + 128) * (64 / 4 + 4) * 4;
-    static constexpr uint32_t w4a8_shared       = (64 * (64 / 2 + 4) + 64 * (64 / 16) + 64 * (64 / 4 + 4) + 256 + 256 + 16 + 1) * 4;
-    static constexpr uint32_t w4a8_large_shared = (64 * (64 / 2 + 4) + 64 * (64 / 16) + 128 * (64 / 4 + 4) + 256 + 256 + 16 + 1) * 4;
     struct Device {
         const ggml_ext_vulkan_api* api;
         ggml_ext_vulkan_device_info info;
         ggml_ext_vulkan_compute_info compute;
-        bool subgroup, cm2, cm2_small;
-        bool w4a4_cm2, w4a8_cm2;
+        bool subgroup, cm1_amd, cm2, cm2_small;
+        bool w4a4_cm2;
         uint32_t cm_m, cm_n, cm_k;
     };
     static bool device_info(ggml_backend_dev_t dev, Device& d) {
@@ -51,7 +80,9 @@ namespace sd_vulkan_i8 {
         auto service = compute();
         if (!d.api->device_info(dev, &d.info) || !service->properties(dev, &d.compute))
             return false;
-        d.subgroup = d.info.subgroup_size == 32 && d.info.full_subgroups && d.info.subgroup_shuffle && d.compute.subgroup_arithmetic && d.info.max_group_invocations >= 256;
+        const bool wave32 = d.info.subgroup_size == 32 ||
+                            (d.info.subgroup_size_control && d.info.subgroup_min_size <= 32 && d.info.subgroup_max_size >= 32);
+        d.subgroup        = wave32 && d.info.full_subgroups && d.info.subgroup_shuffle && d.compute.subgroup_arithmetic && d.info.max_group_invocations >= 256;
         ggml_ext_vulkan_matrix_properties prop;
         for (uint32_t i = 0; service->matrix_properties(dev, i, &prop); ++i) {
             if (prop.a != GGML_TYPE_I8 || prop.b != GGML_TYPE_I8 || prop.accumulator != GGML_TYPE_I32 || prop.result != GGML_TYPE_I32 || prop.saturating || !prop.m || !prop.n || !prop.k)
@@ -61,16 +92,25 @@ namespace sd_vulkan_i8 {
                 d.cm_n = prop.n;
                 d.cm_k = prop.k;
             }
+            if (!prop.flexible && !prop.workgroup_scope && prop.m == 16 && prop.n == 16 && prop.k == 16)
+                d.cm1_amd = true;
             if (prop.flexible && prop.workgroup_scope && prop.invocations == 128 && 128 % prop.m == 0 && 64 % prop.n == 0 && 64 % prop.k == 0 && sizeof(sd_vulkan_shaders::mul_mat_i8_tensorwise_cm2) > 4) {
                 d.cm2 = true;
                 d.cm2_small |= 64 % prop.m == 0 && 32 % prop.n == 0;
             }
             if (prop.flexible && prop.workgroup_scope && prop.invocations == 256 && d.info.max_group_size[0] >= 256 && 64 % prop.m == 0 && 64 % prop.n == 0) {
                 d.w4a4_cm2 |= d.compute.shared_memory >= w4a4_shared && 64 % prop.k == 0 && sizeof(sd_vulkan_shaders::mul_mat_w4a4_convrot_cm2) > 4;
-                d.w4a8_cm2 |= d.compute.shared_memory >= w4a8_shared && 32 % prop.k == 0 && sizeof(sd_vulkan_shaders::mul_mat_w4a8_convrot_cm2) > 4;
             }
         }
+        d.cm1_amd = d.cm1_amd && sizeof(sd_vulkan_shaders::mul_mat_i8_tensorwise_cm1_amd) > 4 &&
+                    d.info.subgroup_size_control && d.info.subgroup_min_size <= 64 && d.info.subgroup_max_size >= 64 &&
+                    d.info.full_subgroups && d.info.max_group_invocations >= 256 &&
+                    d.info.max_group_size[0] >= 256 && d.compute.shared_memory >= i8_cm1_amd_shared(4) &&
+                    sd_backend_is_amd_vulkan(dev);
         return d.info.integer_dot_product && sizeof(sd_vulkan_shaders::mul_mat_i8_tensorwise) > 4;
+    }
+    static bool use_cm1_amd(const Device& d, int64_t rows, int64_t cols) {
+        return d.cm1_amd && rows >= 128 && cols % 128 == 0;
     }
     static const ggml_tensor* node(const ggml_cgraph* graph, int i) {
         return ggml_graph_node(const_cast<ggml_cgraph*>(graph), i);
@@ -109,31 +149,51 @@ namespace sd_vulkan_i8 {
     static bool can_modulate(const Device& d, int64_t k, bool affine) {
         return (k == 4096 || k == 6144 || (affine && k == 5376)) && d.info.max_group_invocations >= 512 && d.info.max_group_size[0] >= 512 && d.compute.shared_memory >= (k + 1024) * 4;
     }
-    static bool can_quantize(const Device& d, const ggml_tensor* dst) {
+    static bool can_quantize(const Device& d, const ggml_tensor* dst, bool allow_unrotated = false) {
         int group;
-        if (!sd_ggml_convrot_describe(dst, &group) || group != 256 || !bounded(d, dst) || !bounded(d, dst->src[0]))
+        if (!sd_ggml_convrot_describe(dst, &group) || (group != 256 && !(allow_unrotated && group == 1)) ||
+            !bounded(d, dst) || !bounded(d, dst->src[0]))
             return false;
         const auto* x = dst->src[0];
+        if (group == 1 && (x->ne[0] % 256 || (uint64_t(x->ne[0]) * GGML_PAD(ggml_nrows(x), 4)) % d.info.buffer_alignment))
+            return false;
         return x->ne[0] <= UINT32_MAX && ggml_nrows(x) <= UINT32_MAX && d.info.max_group_invocations >= 256 && d.info.max_group_size[0] >= 256;
+    }
+    static uint64_t w4a8_chunk_cols(const Device& d, const SDI8Operation& op) {
+        const auto max_bytes = std::min<uint64_t>(UINT32_MAX, d.info.max_buffer_range);
+        if (op.decoded_weight_bytes() <= max_bytes)
+            return op.weight->ne[1];
+        // Complete GEMM tiles also keep the packed weights, group scales, and channel vectors aligned.
+        const auto alignment = std::max<uint64_t>(128, d.info.buffer_alignment / sizeof(float));
+        return max_bytes / op.k() / alignment * alignment;
+    }
+    static bool is_unchunked_matmul(const Device& d, const ggml_tensor* mat) {
+        SDI8Operation op;
+        // SwiGLU and residual epilogues index full-width projections.
+        return sd_ggml_i8_describe(mat, &op) &&
+               (!op.codebook || w4a8_chunk_cols(d, op) == uint64_t(op.weight->ne[1]));
     }
     static bool can_matmul(const Device& d, const ggml_tensor* dst) {
         SDI8Operation op;
-        if (!sd_ggml_i8_describe(dst, &op) || !op.packed || op.group_size != 256 || !op.weight_scale || !bounded(d, dst))
+        if (!sd_ggml_i8_describe(dst, &op) || !op.packed || !op.weight_scale || !bounded(d, dst))
             return false;
         for (auto* t : {op.weight, op.input, op.weight_scale, op.bias})
             if (t && !bounded(d, t))
                 return false;
-        const uint64_t cols = op.weight->ne[1], rows = ggml_nrows(dst);
-        return op.weight->ne[0] % 256 == 0 && op.weight->ne[0] <= UINT32_MAX && cols <= UINT32_MAX && rows <= UINT32_MAX &&
-               (cols + 15) / 16 <= d.info.max_group_count[0] && (rows + 15) / 16 <= d.info.max_group_count[1] &&
+        if (op.codebook && (!bounded(d, op.codebook) || !bounded(d, op.relative_scale) || !w4a8_chunk_cols(d, op)))
+            return false;
+        const uint64_t k = op.k(), cols = op.weight->ne[1], rows = ggml_nrows(dst);
+        return k % 64 == 0 && k <= UINT32_MAX && ggml_nelements(dst) <= UINT32_MAX &&
+               (k * ((rows + 3) / 4 * 4)) % d.info.buffer_alignment == 0 &&
+               (cols + 63) / 64 <= d.info.max_group_count[0] && (rows + 31) / 32 <= d.info.max_group_count[1] &&
                d.info.max_group_invocations >= 256 && d.info.max_group_size[0] >= 16 && d.info.max_group_size[1] >= 16;
     }
     static bool w4_supports(ggml_backend_dev_t dev, const ggml_tensor* dst, void*) {
         Device d;
         SDW4Operation op;
         if (!device_info(dev, d) || !sd_ggml_w4_describe(dst, &op) || !bounded(d, dst) ||
-            sizeof(sd_vulkan_shaders::mul_mat_w4a4_convrot) <= 4 || sizeof(sd_vulkan_shaders::mul_mat_w4a8_convrot) <= 4 ||
-            d.compute.shared_memory < (op.kind == SDW4Kind::W4A8 ? 16452u : 13312u) || d.info.max_push_constants < 16)
+            sizeof(sd_vulkan_shaders::mul_mat_w4a4_convrot) <= 4 ||
+            d.compute.shared_memory < 13312 || d.info.max_push_constants < 16)
             return false;
         for (auto* t : dst->src)
             if (t && (!bounded(d, t) || ggml_nbytes(t) > UINT32_MAX))
@@ -156,7 +216,7 @@ namespace sd_vulkan_i8 {
             mul->op != GGML_OP_MUL || mul->src[1] != sigmoid ||
             !is_convrot(quant) || quant->src[0] != mul ||
             sigmoid->ne[0] != 6144 || !ggml_are_same_shape(sigmoid, mul->src[0]) ||
-            !can_quantize(device, quant)) {
+            !can_quantize(device, quant, true)) {
             return false;
         }
         for (const ggml_tensor* tensor : {sigmoid->src[0], mul->src[0]}) {
@@ -177,7 +237,7 @@ namespace sd_vulkan_i8 {
         if (glu->op != GGML_OP_GLU || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU ||
             glu->src[1] == nullptr || param_i32(glu, 1) != 0 ||
             !is_convrot(quant) || quant->src[0] != glu ||
-            !can_quantize(device, quant) || !ggml_is_contiguous(glu->src[0]) || !ggml_is_contiguous(glu->src[1])) {
+            !can_quantize(device, quant, true) || !ggml_is_contiguous(glu->src[0]) || !ggml_is_contiguous(glu->src[1])) {
             return false;
         }
         for (const ggml_tensor* tensor : {glu->src[0], glu->src[1]}) {
@@ -193,7 +253,7 @@ namespace sd_vulkan_i8 {
             return 0;
         }
         const ggml_tensor* quant = node(graph, quant_idx);
-        if (!is_convrot(quant) || !can_quantize(device, quant)) {
+        if (!is_convrot(quant) || !can_quantize(device, quant, true)) {
             return 0;
         }
         const ggml_tensor* nodes[4]{};
@@ -296,8 +356,13 @@ namespace sd_vulkan_i8 {
         return count;
     }
 
+    static bool use_cm1_swiglu(const Device& d, const ggml_tensor* mat) {
+        return !d.cm2 && use_cm1_amd(d, ggml_nrows(mat), mat->ne[0]) &&
+               d.compute.shared_memory >= i8_cm1_amd_shared(4, true);
+    }
+
     static bool match_i8_swiglu_split(const Device& device, const ggml_cgraph* graph, int i, int* indices) {
-        if (i < 2 || i >= count_nodes(graph) || !device.cm2_small) {
+        if (i < 2 || i >= count_nodes(graph) || (!device.cm2_small && !device.cm1_amd)) {
             return false;
         }
         const ggml_tensor* glu = node(graph, i);
@@ -309,7 +374,10 @@ namespace sd_vulkan_i8 {
         }
         const ggml_tensor* gate = glu->src[0];
         const ggml_tensor* up   = glu->src[1];
-        if (gate == up || gate->src[1] != up->src[1] || !ggml_are_same_shape(gate, up)) {
+        SDI8Operation gate_op, up_op;
+        if (gate == up || (!device.cm2_small && !use_cm1_swiglu(device, gate)) ||
+            !sd_ggml_i8_describe(gate, &gate_op) || !sd_ggml_i8_describe(up, &up_op) ||
+            gate_op.codebook || up_op.codebook || gate_op.input != up_op.input || !ggml_are_same_shape(gate, up)) {
             return false;
         }
         for (auto mat : {gate, up}) {
@@ -338,13 +406,15 @@ namespace sd_vulkan_i8 {
     }
 
     static bool can_fuse_i8_swiglu(const Device& device, const ggml_cgraph* graph, int i) {
-        if (i + 1 >= count_nodes(graph) || !device.cm2_small) {
+        if (i + 1 >= count_nodes(graph) || (!device.cm2_small && !device.cm1_amd)) {
             return false;
         }
         const ggml_tensor* mat = node(graph, i);
         const ggml_tensor* glu = node(graph, i + 1);
-        return is_mat(mat) && can_matmul(device, mat) &&
-               mat->view_src == nullptr && mat->src[3] == nullptr && mat->ne[0] % 256 == 0 &&
+        if (!device.cm2_small && !use_cm1_swiglu(device, mat))
+            return false;
+        return is_unchunked_matmul(device, mat) && can_matmul(device, mat) &&
+               mat->view_src == nullptr && (!device.cm2_small || mat->src[3] == nullptr) && mat->ne[0] % 256 == 0 &&
                glu->op == GGML_OP_GLU && ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU &&
                param_i32(glu, 1) == 0 && glu->src[0] == mat && glu->src[1] == nullptr &&
                glu->type == GGML_TYPE_F32 && ggml_is_contiguous(glu) &&
@@ -352,7 +422,7 @@ namespace sd_vulkan_i8 {
     }
 
     static int match_i8_residual(const Device& device, const ggml_cgraph* graph, int add_idx, int* indices) {
-        if (add_idx < 2 || add_idx >= count_nodes(graph) || !device.cm2) {
+        if (add_idx < 2 || add_idx >= count_nodes(graph) || (!device.cm2 && !device.cm1_amd)) {
             return 0;
         }
         const ggml_tensor* dst = node(graph, add_idx);
@@ -366,7 +436,8 @@ namespace sd_vulkan_i8 {
         const ggml_tensor* scaled_mat = mul->src[0];
         const bool scaled             = scaled_mat->op == GGML_OP_SCALE;
         const ggml_tensor* mat        = scaled ? scaled_mat->src[0] : scaled_mat;
-        if (!is_mat(mat) || !can_matmul(device, mat) || mat->src[3] != nullptr ||
+        if (!is_unchunked_matmul(device, mat) || !can_matmul(device, mat) || mat->src[3] != nullptr ||
+            (!device.cm2 && !use_cm1_amd(device, ggml_nrows(mat), mat->ne[0])) ||
             (scaled && param_f32(scaled_mat, 1) != 0.0f)) {
             return 0;
         }
@@ -466,6 +537,9 @@ namespace sd_vulkan_i8 {
     struct QuantParameters {
         uint32_t k, rows;
     };
+    struct PackParameters {
+        uint32_t words_per_row, rows, scale_offset;
+    };
     struct ModulateParameters {
         uint32_t rows, x_offset, m_offset, h_offset;
         float eps;
@@ -474,9 +548,11 @@ namespace sd_vulkan_i8 {
     struct MatParameters {
         uint32_t n, rows, k, has_bias, row_offset;
         float output_scale;
-        uint32_t group_cols;
+        uint32_t group_cols, output_stride, output_col;
     };
-    static_assert(sizeof(QuantParameters) == 8 && sizeof(ModulateParameters) == 28 && sizeof(MatParameters) == 28, "INT8 push constant layout mismatch");
+    static_assert(sizeof(QuantParameters) == 8 && sizeof(PackParameters) == 12 &&
+                      sizeof(ModulateParameters) == 28 && sizeof(MatParameters) == 36,
+                  "INT8 push constant layout mismatch");
     template <size_t N>
     static ggml_ext_vulkan_pipeline shader(const char* name, const uint32_t (&spirv)[N], uint32_t bindings, uint32_t constants) {
         return {name, spirv, sizeof(spirv), bindings, constants, nullptr, 0, 0, false};
@@ -515,7 +591,81 @@ namespace sd_vulkan_i8 {
         }
         return status;
     }
-    static ggml_status quantize(const ggml_ext_execution_context* e, const Device& d, ggml_tensor* const* nodes, int count) {
+    static ggml_status pack_rows(const ggml_ext_execution_context* e, const Device& d, const ggml_tensor* output) {
+        const auto* input       = output->src[0];
+        const bool requantize   = ggml_is_quantized(input->type);
+        const bool q8           = input->type == GGML_TYPE_Q8_0;
+        const uint32_t words    = uint32_t(input->ne[0] / 4);
+        const uint32_t rows     = uint32_t(ggml_nrows(input));
+        const PackParameters pc = {words, rows, words * (requantize ? rows : GGML_PAD(rows, 4))};
+        ggml_ext_vulkan_binding dst;
+        bool alias;
+        if (!output_binding(e, d, output, {{input}}, dst, alias))
+            return GGML_STATUS_FAILED;
+        const ggml_ext_vulkan_binding bindings[] = {{input}, dst};
+        const uint32_t groups[]                  = {std::min(rows, d.info.max_group_count[0]), 1, 1};
+        constexpr uint32_t words_per_round       = 8 * 64;
+        constexpr uint32_t max_cached_groups     = 8;
+        const bool subgroup_rotation             = d.subgroup && d.info.max_group_size[0] >= 256;
+        const bool q8_subgroup                   = q8 && d.info.float16;
+        const bool k_subgroup                    = subgroup_rotation && words >= words_per_round && input->type != GGML_TYPE_Q8_K &&
+                                                   sd_ggml_requantize_i8_block(input->type).size == 256;
+        const uint32_t cached_groups             = words <= 2 * words_per_round ? 2 : words <= 4 * words_per_round ? 4
+                                                                                                                   : max_cached_groups;
+        const bool retain                        = subgroup_rotation && q8_subgroup && words <= max_cached_groups * words_per_round;
+        auto pipeline                            = SD_VK_PIPELINE(quantize_i8_rowwise, 2, PackParameters);
+        switch (input->type) {
+            case GGML_TYPE_Q4_0:
+                pipeline = SD_VK_PIPELINE(requantize_q4_0, 2, PackParameters);
+                break;
+            case GGML_TYPE_Q4_1:
+                pipeline = SD_VK_PIPELINE(requantize_q4_1, 2, PackParameters);
+                break;
+            case GGML_TYPE_Q5_0:
+                pipeline = SD_VK_PIPELINE(requantize_q5_0, 2, PackParameters);
+                break;
+            case GGML_TYPE_Q5_1:
+                pipeline = SD_VK_PIPELINE(requantize_q5_1, 2, PackParameters);
+                break;
+            case GGML_TYPE_Q8_0:
+                pipeline = retain ? SD_VK_PIPELINE(requantize_q8_register, 2, PackParameters) : SD_VK_PIPELINE(requantize_q8, 2, PackParameters);
+                break;
+            case GGML_TYPE_Q2_K:
+                pipeline = k_subgroup ? SD_VK_PIPELINE(requantize_q2_k_subgroup, 2, PackParameters) : SD_VK_PIPELINE(requantize_q2_k, 2, PackParameters);
+                break;
+            case GGML_TYPE_Q3_K:
+                pipeline = k_subgroup ? SD_VK_PIPELINE(requantize_q3_k_subgroup, 2, PackParameters) : SD_VK_PIPELINE(requantize_q3_k, 2, PackParameters);
+                break;
+            case GGML_TYPE_Q4_K:
+                pipeline = k_subgroup ? SD_VK_PIPELINE(requantize_q4_k_subgroup, 2, PackParameters) : SD_VK_PIPELINE(requantize_q4_k, 2, PackParameters);
+                break;
+            case GGML_TYPE_Q5_K:
+                pipeline = k_subgroup ? SD_VK_PIPELINE(requantize_q5_k_subgroup, 2, PackParameters) : SD_VK_PIPELINE(requantize_q5_k, 2, PackParameters);
+                break;
+            case GGML_TYPE_Q6_K:
+                pipeline = k_subgroup ? SD_VK_PIPELINE(requantize_q6_k_subgroup, 2, PackParameters) : SD_VK_PIPELINE(requantize_q6_k, 2, PackParameters);
+                break;
+            case GGML_TYPE_Q8_K:
+                pipeline = SD_VK_PIPELINE(requantize_q8_k, 2, PackParameters);
+                break;
+            case GGML_TYPE_F32:
+                break;
+            default:
+                return GGML_STATUS_FAILED;
+        }
+        if (d.subgroup && (k_subgroup || !requantize || q8_subgroup)) {
+            if (retain) {
+                pipeline.constants      = &cached_groups;
+                pipeline.constant_count = 1;
+            } else if (!k_subgroup) {
+                pipeline = q8 ? SD_VK_PIPELINE(requantize_q8_subgroup, 2, PackParameters) : SD_VK_PIPELINE(quantize_i8_rowwise_subgroup, 2, PackParameters);
+            }
+            pipeline.full_subgroups         = d.info.full_subgroups;
+            pipeline.required_subgroup_size = d.info.subgroup_size_control ? 32 : 0;
+        }
+        return finish(e, d, output, dst, alias, d.api->dispatch(e->backend, &pipeline, bindings, &pc, groups));
+    }
+    static ggml_status quantize(const ggml_ext_execution_context* e, const Device& d, ggml_tensor* const* nodes, int count, int group) {
         const auto* output                          = nodes[count - 1];
         const auto* first                           = nodes[0];
         const bool modulate                         = count > 1 && (first->op == GGML_OP_NORM || sd_ggml_modulate_describe(first) || first->op == GGML_OP_RMS_NORM);
@@ -562,15 +712,12 @@ namespace sd_vulkan_i8 {
                     *offsets[i] = info.shader_offset / 4;
                 }
             auto pipeline              = rms ? SD_VK_PIPELINE(rms_modulate_convrot, 6, ModulateParameters) : SD_VK_PIPELINE(modulate_convrot, 5, ModulateParameters);
-            const uint32_t constants[] = {k, uint32_t(affine), uint32_t(shift != nullptr)};
+            const uint32_t constants[] = {k, uint32_t(affine), uint32_t(shift != nullptr), uint32_t(group == 256)};
             pipeline.constants         = constants;
-            pipeline.constant_count    = 3;
+            pipeline.constant_count    = 4;
             status                     = d.api->dispatch(e->backend, &pipeline, bindings.data(), &pc, groups);
         } else {
             ggml_ext_vulkan_binding bindings[] = {{x}, packed, scales, {up}};
-            int group;
-            if (!sd_ggml_convrot_describe(output, &group))
-                return GGML_STATUS_FAILED;
             auto pipeline  = group == 64 ? SD_VK_PIPELINE(quantize_i8_convrot_h64, 3, QuantParameters) : SD_VK_PIPELINE(quantize_i8_convrot, 3, QuantParameters);
             bool subgroup  = group == 256 && d.subgroup && k >= 1024;
             uint32_t width = k;
@@ -584,9 +731,15 @@ namespace sd_vulkan_i8 {
             }
             if (up) {
                 subgroup = true;
+                if (group == 1) {
+                    pipeline = k == 16384 ? SD_VK_PIPELINE(swiglu_quantize_i8_rowwise_16384, 4, QuantParameters) : SD_VK_PIPELINE(swiglu_quantize_i8_rowwise, 4, QuantParameters);
+                    if (sigmoid)
+                        pipeline = SD_VK_PIPELINE(sigmoid_quantize_i8_rowwise_6144, 4, QuantParameters);
+                } else {
                 pipeline = k == 16384 ? SD_VK_PIPELINE(swiglu_quantize_i8_convrot_16384, 4, QuantParameters) : SD_VK_PIPELINE(swiglu_quantize_i8_convrot, 4, QuantParameters);
                 if (sigmoid)
                     pipeline = SD_VK_PIPELINE(sigmoid_quantize_i8_convrot_6144, 4, QuantParameters);
+            }
             }
             if (subgroup) {
                 pipeline.full_subgroups         = d.info.full_subgroups;
@@ -627,9 +780,13 @@ namespace sd_vulkan_i8 {
         SDI8Operation op, up;
         if (!sd_ggml_i8_describe(mat, &op) || (up_mat && !sd_ggml_i8_describe(up_mat, &up)))
             return GGML_STATUS_FAILED;
-        const uint32_t k = uint32_t(op.weight->ne[0]), n = uint32_t(op.weight->ne[1]), rows = uint32_t(ggml_nrows(mat));
+        const uint32_t k = uint32_t(op.k()), n = uint32_t(op.weight->ne[1]), rows = uint32_t(ggml_nrows(mat));
         const size_t scale_offset                   = size_t(k) * ((uint64_t(rows) + 3) / 4 * 4);
         std::vector<ggml_ext_vulkan_binding> inputs = {{op.weight}, {op.input}, {op.weight_scale}, {op.bias ? op.bias : op.weight_scale}};
+        if (op.codebook) {
+            inputs.push_back({op.codebook});
+            inputs.push_back({op.relative_scale});
+        }
         if (gate) {
             inputs.push_back({gate});
             inputs.push_back({residual});
@@ -644,36 +801,63 @@ namespace sd_vulkan_i8 {
         bool alias;
         if (!output_binding(e, d, output, inputs, dst, alias, concat ? nullptr : residual))
             return GGML_STATUS_FAILED;
-        auto destination                   = concat ? range(dst, ggml_nbytes(concat->src[0]), ggml_nbytes(tail)) : dst;
+        const uint32_t chunk_cols = op.codebook ? uint32_t(w4a8_chunk_cols(d, op)) : n;
+        if (!chunk_cols)
+            return GGML_STATUS_FAILED;
+        if (op.codebook && alias)
+            dst.offset = GGML_PAD(size_t(chunk_cols) * k, d.info.buffer_alignment);
+
+        const auto destination             = concat ? range(dst, ggml_nbytes(concat->src[0]), ggml_nbytes(tail)) : dst;
+        const uint32_t output_stride       = uint32_t(tail->ne[0]);
         ggml_ext_vulkan_binding bindings[] = {{op.weight}, {op.input, nullptr, 0, scale_offset}, {op.weight_scale}, {op.input, nullptr, scale_offset, size_t(rows) * 4}, {op.bias ? op.bias : op.weight_scale}, destination, {up_mat ? up.weight : gate}, {up_mat ? up.weight_scale : residual}};
+        auto multiply_chunk                = [&](uint32_t first, uint32_t cols) {
+            const uint32_t output_cols = glu ? uint32_t(glu->ne[0]) : cols;
         auto dispatch                      = [&](ggml_ext_vulkan_pipeline pipeline, uint32_t tile_cols, uint32_t tile_rows,
                                                  std::initializer_list<uint32_t> constants, uint32_t row_offset, uint32_t dispatch_rows) {
             if (!dispatch_rows)
                 return GGML_STATUS_SUCCESS;
-            const uint32_t cols     = glu ? uint32_t(glu->ne[0]) : n;
-            MatParameters pc        = {n * (up_mat ? 2u : 1u), rows, k, op.bias ? 1u : 0u, row_offset, output_scale, group_columns(cols, k, tile_cols, glu != nullptr)};
+                MatParameters pc        = {cols * (up_mat ? 2u : 1u), rows, k, op.bias ? 1u : 0u, row_offset, output_scale,
+                                           group_columns(output_cols, k, tile_cols, glu != nullptr), output_stride, first};
             pipeline.constants      = constants.begin();
             pipeline.constant_count = uint32_t(constants.size());
-            const uint32_t groups[] = {(cols + tile_cols - 1) / tile_cols, (dispatch_rows + tile_rows - 1) / tile_rows, 1};
+                const uint32_t groups[] = {(output_cols + tile_cols - 1) / tile_cols, (dispatch_rows + tile_rows - 1) / tile_rows, 1};
             return d.api->dispatch(e->backend, &pipeline, bindings, &pc, groups);
         };
         ggml_status status = GGML_STATUS_SUCCESS;
         if (d.cm2) {
-            const bool large_k       = k % 4096 == 0 || (rows >= n && k >= n);
-            const uint32_t full_rows = (glu || n % 128 == 0) ? rows / 128 * 128 : 0;
+                const bool large_k = k % 4096 == 0 || (rows >= cols && k >= cols);
+                // The aligned store uses a row stride rounded down to 128 columns.
+                const bool aligned_output = cols % 128 == 0 && output_stride % 128 == 0;
+                const uint32_t full_rows  = (glu || aligned_output) ? rows / 128 * 128 : 0;
             auto pipeline            = residual ? SD_VK_PIPELINE(mul_mat_i8_residual_cm2, 8, MatParameters) : up_mat ? SD_VK_PIPELINE(mul_mat_i8_swiglu_split_cm2, 8, MatParameters)
                                                                                                                      : SD_VK_PIPELINE(mul_mat_i8_tensorwise_cm2, 6, MatParameters);
             const uint32_t tile_cols = glu ? 64 : 128;
-            status                   = dispatch(pipeline, tile_cols, 128, {128, 1, glu ? 1u : 0u, tile_cols, glu || large_k ? 128u : 64u}, 0, full_rows);
+                const uint32_t full_k     = (glu || large_k) && k % 128 == 0 ? 128u : 64u;
+                status                    = dispatch(pipeline, tile_cols, 128, {128, 1, glu ? 1u : 0u, tile_cols, full_k}, 0, full_rows);
             if (status == GGML_STATUS_SUCCESS) {
-                const bool small         = d.cm2_small && (glu || n % 128 == 0) && rows - full_rows <= 32;
+                    const bool small         = d.cm2_small && (glu || aligned_output) && rows - full_rows <= 32;
                 const uint32_t tail_cols = small || glu ? 64 : 128, tail_rows = small ? 32 : glu ? 128
                                                                                                  : 64;
-                status = dispatch(pipeline, tail_cols, tail_rows, {tail_rows, small ? 2u : 0u, glu ? 1u : 0u, tail_cols, small ? 256u : 64u}, full_rows, rows - full_rows);
+                    const uint32_t tail_k = small && k % 256 == 0 ? 256u : 64u;
+                    status                = dispatch(pipeline, tail_cols, tail_rows, {tail_rows, small ? 2u : 0u, glu ? 1u : 0u, tail_cols, tail_k}, full_rows, rows - full_rows);
             }
+            } else if (use_cm1_amd(d, rows, cols)) {
+                const bool deep_k = k >= 16384 && k % 128 == 0 && d.compute.shared_memory >= i8_cm1_amd_shared(8, glu != nullptr);
+                auto pipeline     = residual ? SD_VK_PIPELINE(mul_mat_i8_residual_cm1_amd, 8, MatParameters)
+                                             : SD_VK_PIPELINE(mul_mat_i8_tensorwise_cm1_amd, 6, MatParameters);
+                if (glu) {
+                    pipeline = up_mat ? SD_VK_PIPELINE(mul_mat_i8_swiglu_split_cm1_amd, 8, MatParameters)
+                                      : SD_VK_PIPELINE(mul_mat_i8_swiglu_cm1_amd, 6, MatParameters);
+                }
+                pipeline.full_subgroups         = true;
+                pipeline.required_subgroup_size = 64;
+                const bool wide                 = rows >= 2048 && (k == 5376 || k == 14336 || (k == 7168 && output_cols == 5376));
+                const uint32_t interleave       = wide && k != 7168 ? 16u : 1u;
+                status                          = dispatch(pipeline, glu ? 64 : 128, 128, {deep_k ? 8u : 4u, wide ? 8u : 4u, interleave}, 0, rows);
         } else {
             uint32_t coop_rows = 0;
-            if (d.cm_m && k % d.cm_k == 0 && n % (4 * d.cm_n) == 0) {
+                if (d.cm_m && k % d.cm_k == 0 && cols % (4 * d.cm_n) == 0 &&
+                    cols / (4 * d.cm_n) <= d.info.max_group_count[0] && rows / (4 * d.cm_m) <= d.info.max_group_count[1]) {
                 const uint32_t tile_rows        = 4 * d.cm_m;
                 coop_rows                       = rows / tile_rows * tile_rows;
                 auto pipeline                   = SD_VK_PIPELINE(mul_mat_i8_tensorwise_cm1, 6, MatParameters);
@@ -682,9 +866,38 @@ namespace sd_vulkan_i8 {
                 status                          = dispatch(pipeline, 4 * d.cm_n, tile_rows, {d.info.subgroup_size, d.cm_m, d.cm_n, d.cm_k}, 0, coop_rows);
             }
             if (status == GGML_STATUS_SUCCESS)
-                status = dispatch(SD_VK_PIPELINE(mul_mat_i8_tensorwise, 6, MatParameters), 16, 16, {}, coop_rows, rows - coop_rows);
+                    status = dispatch(SD_VK_PIPELINE(mul_mat_i8_tensorwise, 6, MatParameters), 64, 32, {}, coop_rows, rows - coop_rows);
         }
-        if (status == GGML_STATUS_SUCCESS && concat && ggml_nbytes(concat->src[0])) {
+            return status;
+        };
+
+        for (uint32_t first = 0; first < n;) {
+            const uint32_t cols = std::min(chunk_cols, n - first);
+            if (op.codebook) {
+                const size_t packed_row = op.weight->nb[1], scale_row = op.relative_scale->nb[1];
+                bindings[0]                                   = {nullptr, e->workspace, 0, size_t(cols) * k};
+                bindings[2]                                   = range({op.weight_scale}, size_t(first) * sizeof(float), size_t(cols) * sizeof(float));
+                bindings[4]                                   = op.bias ? range({op.bias}, size_t(first) * sizeof(float), size_t(cols) * sizeof(float)) : bindings[2];
+                const ggml_ext_vulkan_binding decode_inputs[] = {
+                    range({op.weight}, first * packed_row, cols * packed_row),
+                    {op.codebook},
+                    range({op.relative_scale}, first * scale_row, cols * scale_row),
+                    bindings[0],
+                };
+                const uint32_t groups_count = cols * (k / 16);
+                const uint32_t groups[]     = {std::min((groups_count + 127) / 128, d.info.max_group_count[0]), 1, 1};
+                const auto pipeline         = SD_VK_PIPELINE(decode_w4a8, 4, uint32_t);
+                const auto status           = d.api->dispatch(e->backend, &pipeline, decode_inputs, &groups_count, groups);
+                if (status != GGML_STATUS_SUCCESS)
+                    return status;
+            }
+            const auto status = multiply_chunk(first, cols);
+            if (status != GGML_STATUS_SUCCESS)
+                return status;
+            first += cols;
+        }
+        ggml_status status = GGML_STATUS_SUCCESS;
+        if (concat && ggml_nbytes(concat->src[0])) {
             ggml_ext_vulkan_binding src = {concat->src[0]}, prefix = range(dst, 0, ggml_nbytes(concat->src[0]));
             status = d.api->copy(e->backend, &src, &prefix);
         }
@@ -698,10 +911,6 @@ namespace sd_vulkan_i8 {
         const size_t scale_offset                     = size_t(k) * ((uint64_t(rows) + 3) / 4 * 4);
         const ggml_ext_vulkan_binding xs              = {op.input, nullptr, scale_offset, size_t(rows) * 4};
         std::vector<ggml_ext_vulkan_binding> bindings = {{op.weight}, {op.input, nullptr, 0, scale_offset}, {op.weight_scale}};
-        if (op.kind == SDW4Kind::W4A8) {
-            bindings.push_back({op.s_channel});
-            bindings.push_back({op.s_rel});
-        }
         bindings.push_back(xs);
         bindings.push_back({op.bias ? op.bias : op.weight_scale});
         ggml_ext_vulkan_binding dst;
@@ -713,17 +922,16 @@ namespace sd_vulkan_i8 {
             uint32_t n, rows, k, bias;
         };
         const Parameters pc = {n, rows, k, op.bias ? 1u : 0u};
-        auto pipeline       = op.kind == SDW4Kind::W4A4 ? SD_VK_PIPELINE(mul_mat_w4a4_convrot, 6, Parameters) : SD_VK_PIPELINE(mul_mat_w4a8_convrot, 8, Parameters);
+        auto pipeline       = SD_VK_PIPELINE(mul_mat_w4a4_convrot, 6, Parameters);
         uint32_t tile_cols = 64, tile_rows = 32;
-        const bool large_w4a4      = op.kind == SDW4Kind::W4A4 && rows >= 512 && d.compute.shared_memory >= w4a4_large_shared;
-        const bool large_w4a8      = op.kind == SDW4Kind::W4A8 && rows >= 512 && d.compute.shared_memory >= w4a8_large_shared;
-        const bool decode_w4a4     = op.kind == SDW4Kind::W4A4 && d.w4a4_cm2 && k % 256 == 0 && n % 64 == 0 && rows >= 128 &&
+        const bool large_w4a4      = rows >= 512 && d.compute.shared_memory >= w4a4_large_shared;
+        const bool decode_w4a4     = d.w4a4_cm2 && k % 256 == 0 && n % 64 == 0 && rows >= 128 &&
                                      aligned(op.weight, 16) && sizeof(sd_vulkan_shaders::mul_mat_w4a4_convrot_decode_cm2) > 4;
-        const uint32_t constants[] = {64, large_w4a4 || large_w4a8 ? 128u : 64u, 64};
+        const uint32_t constants[] = {64, large_w4a4 ? 128u : 64u, 64};
         const char* force_dp4a     = std::getenv("GGML_VK_W4_FORCE_DP4A");
-        if (!(force_dp4a && std::atoi(force_dp4a)) && aligned(op.input, 16) &&
-            (op.kind == SDW4Kind::W4A4 ? d.w4a4_cm2 : d.w4a8_cm2 && aligned(op.weight, 8))) {
-            pipeline = op.kind == SDW4Kind::W4A4 ? SD_VK_PIPELINE(mul_mat_w4a4_convrot_cm2, 6, Parameters) : SD_VK_PIPELINE(mul_mat_w4a8_convrot_cm2, 8, Parameters);
+        const bool use_matrix      = !(force_dp4a && std::atoi(force_dp4a)) && aligned(op.input, 16);
+        if (use_matrix && d.w4a4_cm2) {
+            pipeline = SD_VK_PIPELINE(mul_mat_w4a4_convrot_cm2, 6, Parameters);
             if (decode_w4a4) {
                 struct DecodeParameters {
                     uint32_t n, rows, k, bias, row_offset;
@@ -749,10 +957,40 @@ namespace sd_vulkan_i8 {
             pipeline.constant_count = 3;
             tile_cols               = constants[0];
             tile_rows               = constants[1];
+        } else if (use_matrix && use_cm1_amd(d, rows, n) && aligned(op.weight, 8)) {
+            pipeline                        = SD_VK_PIPELINE(mul_mat_w4a4_convrot_cm1_amd, 6, Parameters);
+            pipeline.full_subgroups         = true;
+            pipeline.required_subgroup_size = 64;
+            tile_cols                       = 128;
+            tile_rows                       = 128;
         }
         const uint32_t groups[] = {(n + tile_cols - 1) / tile_cols, (rows + tile_rows - 1) / tile_rows, 1};
         auto status             = d.api->dispatch(e->backend, &pipeline, bindings.data(), &pc, groups);
         return finish(e, d, output, dst, alias, status);
+    }
+    static bool can_pack_rows(const Device& d, const ggml_tensor* n) {
+        constexpr uint32_t threads = 128;
+        const auto* input          = n->src[0];
+        const size_t alignment     = ggml_is_quantized(input->type) ? sizeof(uint32_t) : 4 * sizeof(float);
+        return bounded(d, n) && bounded(d, input) &&
+               aligned(n, sizeof(uint32_t)) && aligned(input, alignment) &&
+               ggml_nbytes(n) <= UINT32_MAX && ggml_nbytes(input) <= UINT32_MAX &&
+               d.info.max_group_invocations >= threads && d.info.max_group_size[0] >= threads &&
+               d.info.max_push_constants >= sizeof(PackParameters) && d.compute.shared_memory >= threads * sizeof(float);
+    }
+    static bool requantize_supports(ggml_backend_dev_t dev, const ggml_tensor* n, void*) {
+        Device d;
+        const auto k                       = n->src[0]->ne[0];
+        constexpr uint32_t rotation_bytes  = 2 * 128 * 4 * sizeof(float);
+        constexpr uint32_t reduction_bytes = 128 * sizeof(float);
+        return k % 256 == 0 && k <= INT_MAX / 16384 &&
+               device_info(dev, d) && d.compute.shared_memory >= rotation_bytes + reduction_bytes && can_pack_rows(d, n);
+    }
+    static bool quant1_supports(ggml_backend_dev_t dev, const ggml_tensor* n, void*) {
+        Device d;
+        int group;
+        return sd_ggml_convrot_describe(n, &group) && group == 1 && n->ne[0] % 4 == 0 &&
+               device_info(dev, d) && can_pack_rows(d, n);
     }
     static bool quant64_supports(ggml_backend_dev_t dev, const ggml_tensor* n, void*) {
         Device d;
@@ -833,7 +1071,7 @@ namespace sd_vulkan_i8 {
         const auto src = reinterpret_cast<uintptr_t>(input->data) + offset;
         return dst < src + size && src < dst + ggml_nbytes(output);
     }
-    static ggml_status prepare(ggml_backend_t, ggml_tensor* const* nodes, int count, void**, size_t* bytes, void*) {
+    static ggml_status prepare(ggml_backend_t backend, ggml_tensor* const* nodes, int count, void**, size_t* bytes, void*) {
         const auto* output = nodes[count - 1];
         // Fresh outputs cannot alias external inputs except the residual's elementwise reuse.
         const bool fresh = !output->data && !output->view_src &&
@@ -849,6 +1087,13 @@ namespace sd_vulkan_i8 {
             if (!alias)
                 *bytes = 0;
         }
+        SDI8Operation op;
+        if (sd_ggml_i8_describe(nodes[0], &op) && op.codebook) {
+            Device d;
+            if (!device_info(ggml_backend_get_device(backend), d))
+                return GGML_STATUS_FAILED;
+            *bytes += GGML_PAD(w4a8_chunk_cols(d, op) * op.k(), d.info.buffer_alignment);
+        }
         return GGML_STATUS_SUCCESS;
     }
     static void destroy(void*, void*) {}
@@ -858,7 +1103,12 @@ namespace sd_vulkan_i8 {
             return GGML_STATUS_FAILED;
         if (ggml_ext_op_get(nodes[0]) == sd_ggml_w4_op())
             return multiply_w4(e, d, nodes[0]);
-        return is_convrot(nodes[count - 1]) ? quantize(e, d, nodes, count) : multiply(e, d, nodes, count);
+        if (ggml_ext_op_get(nodes[0]) == sd_ggml_requantize_i8_op())
+            return pack_rows(e, d, nodes[0]);
+        int group;
+        if (sd_ggml_convrot_describe(nodes[count - 1], &group))
+            return group == 1 && count == 1 ? pack_rows(e, d, nodes[0]) : quantize(e, d, nodes, count, group);
+        return multiply(e, d, nodes, count);
     }
 #undef SD_VK_PIPELINE
 }
@@ -874,6 +1124,10 @@ void sd_ggml_register_vulkan_i8(ggml_backend_dev_t device) {
     d.prepare              = prepare;
     d.destroy              = destroy;
     d.execute              = execute;
+    d.name      = "sd.requantize_i8.vulkan.v1";
+    d.custom_op = sd_ggml_requantize_i8_op();
+    d.supports  = requantize_supports;
+    GGML_ASSERT(ggml_ext_register_kernel(device, &d));
     d.name                 = "sd.quantize_i8_convrot.vulkan.v1";
     d.op                   = GGML_OP_CUSTOM;
     d.custom_op            = sd_ggml_convrot_op();
@@ -881,6 +1135,9 @@ void sd_ggml_register_vulkan_i8(ggml_backend_dev_t device) {
     GGML_ASSERT(ggml_ext_register_kernel(device, &d));
     d.name     = "sd.quantize_i8_convrot.h64.vulkan.v1";
     d.supports = quant64_supports;
+    GGML_ASSERT(ggml_ext_register_kernel(device, &d));
+    d.name     = "sd.quantize_i8_rowwise.vulkan.v1";
+    d.supports = quant1_supports;
     GGML_ASSERT(ggml_ext_register_kernel(device, &d));
     d.name      = "sd.linear_w4_convrot.vulkan.v1";
     d.custom_op = sd_ggml_w4_op();

@@ -7,6 +7,8 @@
 #include <iomanip>
 #include <sstream>
 #include <thread>
+#include <unordered_set>
+#include <utility>
 
 #include "common/log.h"
 #include "common/media_io.h"
@@ -21,16 +23,22 @@ class JobCancellationMonitor {
 public:
     // The caller holds sd_ctx_mutex until this monitor has joined, keeping the
     // context alive and preventing cancellation from reaching another request.
-    JobCancellationMonitor(sd_ctx_t* ctx, const AsyncGenerationJob& job)
-        : thread_([this, ctx, &job]() {
+    template <typename Cancel>
+    JobCancellationMonitor(const AsyncGenerationJob& job, Cancel cancel)
+        : thread_([this, &job, cancel = std::move(cancel)]() {
               std::unique_lock<std::mutex> lock(mutex_);
               while (!done_) {
                   if (job.cancel_requested.load()) {
-                      // Each generation pass resets the library flag, including ADetailer.
-                      sd_cancel_generation(ctx, SD_CANCEL_ALL);
+                      cancel();
                   }
                   cv_.wait_for(lock, std::chrono::milliseconds(10), [this]() { return done_; });
               }
+          }) {}
+
+    JobCancellationMonitor(sd_ctx_t* ctx, const AsyncGenerationJob& job)
+        : JobCancellationMonitor(job, [ctx]() {
+              // Each generation pass resets the library flag, including ADetailer.
+              sd_cancel_generation(ctx, SD_CANCEL_ALL);
           }) {}
 
     ~JobCancellationMonitor() {
@@ -109,6 +117,38 @@ static void update_job_progress(AsyncGenerationJob& job, const char* stage, cons
     progress.unit        = unit;
 }
 
+// Reports download progress with a smoothed transfer rate. Reused checkpoint bytes count as
+// completed but not as transferred, so they do not inflate the rate.
+static std::function<void(const sd::download::Progress&)> download_progress(AsyncGenerationJob& job) {
+    struct Sample {
+        std::chrono::steady_clock::time_point at{};
+        uint64_t transferred = 0;
+        double rate          = 0;
+        // Retries and checkpoints report without new bytes; only new bytes keep the rate fresh.
+        std::chrono::steady_clock::time_point received{};
+        uint64_t latest = 0;
+    };
+    return [&job, sample = Sample{}](const sd::download::Progress& progress) mutable {
+        const auto now = std::chrono::steady_clock::now();
+        if (sample.at == std::chrono::steady_clock::time_point{} || progress.transferred < sample.transferred) {
+            sample = {now, progress.transferred, 0, now, progress.transferred};
+        } else if (const auto seconds = std::chrono::duration<double>(now - sample.at).count(); seconds >= 0.5) {
+            const double current = double(progress.transferred - sample.transferred) / seconds;
+            sample.rate          = sample.rate > 0 ? sample.rate * 0.7 + current * 0.3 : current;
+            sample.at            = now;
+            sample.transferred   = progress.transferred;
+        }
+        if (progress.transferred > sample.latest) {
+            sample.latest   = progress.transferred;
+            sample.received = now;
+        }
+        update_job_progress(job, "downloading", progress.detail.c_str(), 0, progress.completed, progress.total, "bytes");
+        std::lock_guard<std::mutex> lock(job.progress_mutex);
+        job.progress.rate         = sample.rate;
+        job.progress.rate_updated = sample.received;
+    };
+}
+
 static void finish_job_progress(AsyncGenerationJob& job) {
     std::lock_guard<std::mutex> lock(job.progress_mutex);
     job.progress.finished = std::chrono::steady_clock::now();
@@ -133,6 +173,11 @@ class JobCallbacksGuard {
                             guard.detailing_ ? progress->stage : progress->detail,
                             progress->sample_pass, progress->completed, progress->total, progress->unit);
     }
+}
+
+class JobProgressGuard {
+    sd_ctx_t* ctx_;
+    sd_status_t status_;
 
 public:
     JobCallbacksGuard(sd_ctx_t* ctx, AsyncGenerationJob& job, ServerRuntime& runtime)
@@ -143,9 +188,9 @@ public:
         sd_set_generation_progress_callback(ctx_, progress_callback, this);
     }
 
-    ~JobCallbacksGuard() {
-        sd_set_generation_progress_callback(ctx_, nullptr, nullptr);
-        clear_preview_callback();
+    ~JobProgressGuard() {
+        if (status_ == SD_STATUS_OK && sd_ctx_set_progress_callback(ctx_, nullptr, nullptr, nullptr) != SD_STATUS_OK)
+            LOG_WARN("could not clear job progress callback: %s", sd_get_last_error());
     }
 
     void begin_detailing() {
@@ -235,8 +280,9 @@ std::string make_async_job_id(AsyncJobManager& manager) {
 }
 
 bool cancel_queued_job(AsyncJobManager& manager, AsyncGenerationJob& job) {
-    auto new_end = std::remove(manager.queue.begin(), manager.queue.end(), job.id);
-    if (new_end == manager.queue.end()) {
+    auto& queue  = job.kind == AsyncJobKind::DglDownload ? manager.download_queue : manager.queue;
+    auto new_end = std::remove(queue.begin(), queue.end(), job.id);
+    if (new_end == queue.end()) {
         return false;
     }
 
@@ -277,9 +323,13 @@ json make_async_job_json(const AsyncJobManager& manager, const AsyncGenerationJo
             {"stage", progress.stage},
             {"detail", progress.detail},
             {"pass", progress.sample_pass},
-            {"completed", progress.total > 0 ? json(progress.completed) : json(nullptr)},
+            {"completed", progress.total > 0 || progress.unit == "bytes" ? json(progress.completed) : json(nullptr)},
             {"total", progress.total > 0 ? json(progress.total) : json(nullptr)},
             {"unit", progress.unit.empty() ? json(nullptr) : json(progress.unit)},
+            {"rate", progress.unit == "bytes" && progress.rate > 0 && job.completed_at == 0 &&
+                             std::chrono::steady_clock::now() - progress.rate_updated < std::chrono::seconds(3)
+                         ? json(progress.rate)
+                         : json(nullptr)},
             {"stage_elapsed_ms", std::chrono::duration_cast<std::chrono::milliseconds>(end - progress.stage_started).count()},
             {"elapsed_ms", job.started_at == 0 ? 0 : std::max<int64_t>(0, (job.completed_at == 0 ? unix_timestamp_now_ms() : job.completed_at) - job.started_at)},
         };
@@ -287,7 +337,8 @@ json make_async_job_json(const AsyncJobManager& manager, const AsyncGenerationJo
 
     if (job.status == AsyncJobStatus::Queued) {
         size_t position = 1;
-        for (const auto& queued_id : manager.queue) {
+        const auto& queue = job.kind == AsyncJobKind::DglDownload ? manager.download_queue : manager.queue;
+        for (const auto& queued_id : queue) {
             if (queued_id == job.id) {
                 result["queue_position"] = position;
                 break;
@@ -360,6 +411,11 @@ bool execute_img_gen_job(ServerRuntime& runtime,
     {
         std::lock_guard<std::mutex> lock(*runtime.sd_ctx_mutex);
         if (job.cancel_requested.load()) {
+            return false;
+        }
+        JobProgressGuard progress(runtime.sd_ctx, job);
+        if (progress.status() != SD_STATUS_OK) {
+            error_message = sd_get_last_error();
             return false;
         }
         JobCancellationMonitor cancellation(runtime.sd_ctx, job);
@@ -477,15 +533,17 @@ bool execute_vid_gen_job(ServerRuntime& runtime,
                                                                              output_fps,
                                                                              job.vid_gen.output_compression,
                                                                              generated_audio,
-                                                                             str_params);
+                                                                             str_params,
+                                                                             &output_media_mime_type,
+                                                                             results.video_frames());
     free_sd_audio(generated_audio);
     if (video_bytes.empty()) {
-        error_message = "failed to encode generated video container";
+        const auto* detail = sd_dgl_error();
+        error_message      = detail && *detail ? detail : "failed to encode generated video container";
         return false;
     }
 
     output_media_b64       = base64_encode(video_bytes);
-    output_media_mime_type = video_mime_type(job.vid_gen.output_format);
     output_frame_count     = num_results;
     return true;
 }
@@ -529,6 +587,7 @@ void async_job_worker(ServerRuntime& runtime) {
         int output_frame_count = 0;
         int output_fps         = 0;
         std::string error_message;
+        const char* error_code = "generation_failed";
         bool ok = false;
 
         if (job->kind == AsyncJobKind::ImgGen) {
@@ -554,6 +613,7 @@ void async_job_worker(ServerRuntime& runtime) {
             }
 
             job->completed_at = unix_timestamp_now_ms();
+            job->download_reservation.release();
             finish_job_progress(*job);
             if (job->cancel_requested.load()) {
                 job->status        = AsyncJobStatus::Cancelled;
@@ -571,7 +631,7 @@ void async_job_worker(ServerRuntime& runtime) {
                 job->error_message.clear();
             } else {
                 job->status        = AsyncJobStatus::Failed;
-                job->error_code    = "generation_failed";
+                job->error_code    = error_code;
                 job->error_message = error_message.empty() ? "unknown generation error" : error_message;
                 job->result_images_b64.clear();
                 job->result_generation_info = nullptr;
@@ -583,5 +643,64 @@ void async_job_worker(ServerRuntime& runtime) {
 
             purge_expired_jobs(manager);
         }
+    }
+}
+
+static bool execute_download_job(ServerRuntime& runtime, AsyncGenerationJob& job, std::string& error_message) {
+    try {
+        sd::download::Events events;
+        events.cancelled = [&job] { return job.cancel_requested.load(); };
+        events.log       = [](const std::string& message) { LOG_INFO("%s", message.c_str()); };
+        events.progress  = download_progress(job);
+        update_job_progress(job, "downloading", "", 0, 0, 0, "bytes");
+        const bool prepared = runtime.models->dgl_model_sources->prepare(job.dgl_source, events, job.download_paths);
+        refresh_catalog_after_download(runtime);
+        return prepared;
+    } catch (const std::exception& error) {
+        refresh_catalog_after_download(runtime);
+        error_message = error.what();
+        return false;
+    }
+}
+
+void download_job_worker(ServerRuntime& runtime) {
+    AsyncJobManager& manager = *runtime.async_job_manager;
+    while (true) {
+        std::shared_ptr<AsyncGenerationJob> job;
+        {
+            std::unique_lock<std::mutex> lock(manager.mutex);
+            manager.download_cv.wait(lock, [&] { return manager.stop || !manager.download_queue.empty(); });
+            if (manager.stop)
+                break;
+            const auto job_id = manager.download_queue.front();
+            manager.download_queue.pop_front();
+            auto it = manager.jobs.find(job_id);
+            if (it == manager.jobs.end())
+                continue;
+            job             = it->second;
+            job->status     = AsyncJobStatus::Generating;
+            job->started_at = unix_timestamp_now_ms();
+        }
+
+        std::string error_message;
+        const bool ok = execute_download_job(runtime, *job, error_message);
+
+        std::lock_guard<std::mutex> lock(manager.mutex);
+        job->dgl_source.clear();
+        job->download_reservation.release();
+        job->completed_at = unix_timestamp_now_ms();
+        finish_job_progress(*job);
+        if (job->cancel_requested.load()) {
+            job->status        = AsyncJobStatus::Cancelled;
+            job->error_code    = "cancelled";
+            job->error_message = "job cancelled by client";
+        } else if (ok) {
+            job->status = AsyncJobStatus::Completed;
+        } else {
+            job->status        = AsyncJobStatus::Failed;
+            job->error_code    = "download_failed";
+            job->error_message = error_message.empty() ? "download failed" : error_message;
+        }
+        purge_expired_jobs(manager);
     }
 }

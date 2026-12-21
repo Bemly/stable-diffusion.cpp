@@ -177,6 +177,7 @@ class SDImageVec {
 private:
     std::vector<sd_image_t> images_;
     std::vector<std::string> generation_infos_;
+    SDResultPtr video_result_;
 
 public:
     SDImageVec() = default;
@@ -185,7 +186,7 @@ public:
     SDImageVec& operator=(const SDImageVec&) = delete;
 
     SDImageVec(SDImageVec&& other) noexcept
-        : images_(std::move(other.images_)), generation_infos_(std::move(other.generation_infos_)) {
+        : images_(std::move(other.images_)), generation_infos_(std::move(other.generation_infos_)), video_result_(std::move(other.video_result_)) {
     }
 
     SDImageVec& operator=(SDImageVec&& other) noexcept {
@@ -193,6 +194,7 @@ public:
             clear();
             images_           = std::move(other.images_);
             generation_infos_ = std::move(other.generation_infos_);
+            video_result_     = std::move(other.video_result_);
         }
         return *this;
     }
@@ -309,6 +311,7 @@ public:
         }
         images_.clear();
         generation_infos_.clear();
+        video_result_.reset();
     }
 };
 

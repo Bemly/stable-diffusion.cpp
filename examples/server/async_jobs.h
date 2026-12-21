@@ -9,6 +9,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <variant>
 #include <vector>
 
 
@@ -39,7 +40,17 @@ struct AsyncJobProgress {
     int64_t total                                       = 0;
     std::chrono::steady_clock::time_point stage_started = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point finished{};
+    // Transfer rate in bytes per second while downloading.
+    double rate = 0;
+    std::chrono::steady_clock::time_point rate_updated{};
 };
+
+struct DglJobInput {
+    std::string name;
+    std::variant<std::string, std::vector<uint8_t>> value;
+};
+
+std::vector<sd_dgl_input_t> dgl_input_bindings(const std::vector<DglJobInput>& inputs);
 
 struct AsyncGenerationJob {
     std::string id;
@@ -74,6 +85,9 @@ struct AsyncJobManager {
     std::unordered_map<std::string, std::shared_ptr<AsyncGenerationJob>> jobs;
     std::unordered_map<std::string, int64_t> expired_jobs;
     std::deque<std::string> queue;
+    // Downloads run on their own worker so they never hold the generation context.
+    std::deque<std::string> download_queue;
+    std::condition_variable download_cv;
     uint64_t next_id              = 0;
     bool stop                     = false;
     size_t max_pending_jobs       = 64;
@@ -100,3 +114,4 @@ bool execute_vid_gen_job(ServerRuntime& runtime,
                          json& output_info,
                          std::string& error_message);
 void async_job_worker(ServerRuntime& runtime);
+void download_job_worker(ServerRuntime& runtime);

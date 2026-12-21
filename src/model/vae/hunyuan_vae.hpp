@@ -89,42 +89,49 @@ namespace Hunyuan {
             int pad_w = std::get<2>(kernel_size) / 2;
             int pad_h = std::get<1>(kernel_size) / 2;
             int pad_t = std::get<0>(kernel_size) - 1;
-            std::vector<ggml_tensor*> temporal_frames;
-            temporal_frames.reserve(x->ne[2] + pad_t);
+            auto padded = ggml_ext_cont(ctx, x);
             if (pad_t > 0) {
-                if (carry != nullptr && carry->is_continuation()) {
-                    auto previous = carry->take();
-                    GGML_ASSERT(previous->ne[2] <= pad_t);
-                    for (int64_t frame = 0; frame < previous->ne[2]; frame++) {
-                        temporal_frames.push_back(ggml_ext_slice(ctx, previous, 2, frame, frame + 1));
+                auto input                = padded;
+                auto previous             = carry != nullptr && carry->is_continuation() ? carry->take() : nullptr;
+                const int64_t frames      = input->ne[2];
+                const int64_t prev_frames = previous != nullptr ? previous->ne[2] : 0;
+                GGML_ASSERT(prev_frames <= pad_t);
+                const int64_t missing = pad_t - prev_frames;
+
+                auto repeat_first = [&](int64_t count) {
+                    auto first = ggml_ext_slice(ctx, input, 2, 0, 1, false);
+                    return count == 1 ? first : ggml_repeat_4d(ctx->ggml_ctx, first, first->ne[0], first->ne[1], count, first->ne[3]);
+                };
+
+                auto prefix = previous;
+                if (missing > 0) {
+                    auto first = repeat_first(missing);
+                    prefix     = previous != nullptr ? ggml_concat(ctx->ggml_ctx, previous, first, 2) : first;
                     }
-                    for (int64_t frame = previous->ne[2]; frame < pad_t; frame++) {
-                        temporal_frames.push_back(ggml_ext_slice(ctx, x, 2, 0, 1));
-                    }
+                padded = ggml_concat(ctx->ggml_ctx, prefix, input, 2);
+
+                if (carry != nullptr && carry->output != nullptr) {
+                    if (frames >= pad_t) {
+                        auto tail = ggml_ext_slice(ctx, x, 2, frames - pad_t, frames, false);
+                        carry->push(ggml_cont(ctx->ggml_ctx, tail));
                 } else {
-                    auto first = ggml_ext_slice(ctx, x, 2, 0, 1);
-                    for (int frame = 0; frame < pad_t; frame++) {
-                        temporal_frames.push_back(first);
+                        // Avoid retaining the padding buffer across decoder chunks.
+                        const int64_t keep_first = std::min<int64_t>(missing, pad_t - frames);
+                        const int64_t keep_prev  = pad_t - frames - keep_first;
+                        auto tail                = input;
+                        if (keep_first > 0) {
+                            tail = frames == 1 ? repeat_first(keep_first + 1)
+                                               : ggml_concat(ctx->ggml_ctx, repeat_first(keep_first), tail, 2);
+                        }
+                        if (keep_prev > 0) {
+                            auto prev_tail = ggml_ext_slice(ctx, previous, 2, prev_frames - keep_prev, prev_frames, false);
+                            tail           = ggml_concat(ctx->ggml_ctx, prev_tail, tail, 2);
+                        }
+                        carry->push(tail);
                     }
                 }
             }
-            for (int64_t frame = 0; frame < x->ne[2]; frame++) {
-                temporal_frames.push_back(ggml_ext_slice(ctx, x, 2, frame, frame + 1));
-            }
 
-            if (pad_t > 0 && carry != nullptr && carry->output != nullptr) {
-                ggml_tensor* next = nullptr;
-                for (int frame = pad_t; frame > 0; frame--) {
-                    auto item = temporal_frames[temporal_frames.size() - frame];
-                    next      = next == nullptr ? item : ggml_concat(ctx->ggml_ctx, next, item, 2);
-                }
-                carry->push(ggml_cont(ctx->ggml_ctx, next));
-            }
-
-            ggml_tensor* padded = nullptr;
-            for (auto frame : temporal_frames) {
-                padded = padded == nullptr ? frame : ggml_concat(ctx->ggml_ctx, padded, frame, 2);
-            }
             auto replicate_pad = [&](ggml_tensor* input, int dim, int left, int right) {
                 if (left > 0) {
                     auto first = ggml_ext_slice(ctx, input, dim, 0, 1);
@@ -200,7 +207,7 @@ namespace Hunyuan {
             v = ggml_reshape_3d(ctx->ggml_ctx, v, w * h * t, c, b);              // [b, c, t*h*w]
             v = ggml_ext_cont(ctx, ggml_ext_torch_permute(ctx, v, 1, 0, 2, 3));  // [b, t*h*w, c]
 
-            x = ggml_ext_attention_ext(ctx, q, k, v, 1, nullptr, false, ctx->flash_attn_enabled);  // [b, t*h*w, c]
+            x = ggml_ext_attention_ext(ctx, q, k, v, 1, nullptr, false, ctx->attn_type);  // [b, t*h*w, c]
 
             x = ggml_ext_cont(ctx, ggml_permute(ctx->ggml_ctx, x, 1, 0, 2, 3));  // [b, c, t*h*w]
             x = ggml_reshape_4d(ctx->ggml_ctx, x, w, h, t, c * b);               // [b*c, t, h, w]
@@ -755,6 +762,7 @@ namespace Hunyuan {
             : VAE(version, backend, prefix, weight_manager),
               decode_only(decode_only ||
                           tensor_storage_map.find(prefix + ".encoder.conv_in.conv.weight") == tensor_storage_map.end()) {
+            tile_decoder = TileDecoder::Video;
             if (!this->decode_only) {
                 encoder.init(params_ctx, tensor_storage_map, prefix + ".encoder");
             }
@@ -800,15 +808,14 @@ namespace Hunyuan {
             return latents * 1.03682f;
         }
 
-        ggml_cgraph* build_graph(const sd::Tensor<float>& input_tensor, bool decode_graph) {
+        ggml_cgraph* build_graph(ggml_tensor* input, bool decode_graph) override {
             size_t graph_size = HUNYUAN_VIDEO_VAE_GRAPH_SIZE;
             if (decode_graph) {
                 graph_size = std::max(graph_size,
                                       HUNYUAN_VIDEO_VAE_GRAPH_SIZE_PER_LATENT_FRAME *
-                                          static_cast<size_t>(input_tensor.shape()[2]));
+                                          static_cast<size_t>(input->ne[2]));
             }
             ggml_cgraph* gf     = new_graph_custom(graph_size);
-            ggml_tensor* input  = make_input(input_tensor);
             auto runner_ctx     = get_context();
             ggml_tensor* output = decode_graph ? decoder.forward(&runner_ctx, input)
                                                : encoder.forward(&runner_ctx, input);
@@ -830,7 +837,7 @@ namespace Hunyuan {
             }
             const auto& graph_input = expanded.empty() ? input : expanded;
             auto get_graph          = [&]() -> ggml_cgraph* {
-                return build_graph(graph_input, decode_graph);
+                return build_graph(make_input(graph_input), decode_graph);
             };
             auto output = restore_trailing_singleton_dims(GGMLRunner::compute(get_graph,
                                                                               n_threads,

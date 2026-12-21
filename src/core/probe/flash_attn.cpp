@@ -3,7 +3,7 @@
 #include <array>
 #include <cstring>
 #include <exception>
-#include <sstream>
+#include <regex>
 #include <utility>
 #include <vector>
 
@@ -13,27 +13,30 @@
 #include "core/probe/backend_probe.h"
 #include "core/util.h"
 
-static bool is_vulkan_nvidia_rtx(ggml_backend_t backend) {
+static bool is_backend(ggml_backend_t backend, const char* name) {
     auto device = ggml_backend_get_device(backend);
-    if (device == nullptr) {
-        return false;
-    }
-    auto reg = ggml_backend_dev_backend_reg(device);
-    if (reg == nullptr || std::strcmp(ggml_backend_reg_name(reg), "Vulkan") != 0) {
-        return false;
-    }
+    auto reg    = device != nullptr ? ggml_backend_dev_backend_reg(device) : nullptr;
+    return reg != nullptr && std::strcmp(ggml_backend_reg_name(reg), name) == 0;
+}
+
+static const char* vulkan_flash_attention_shortcut(ggml_backend_dev_t device) {
     const char* description = ggml_backend_dev_description(device);
-    if (description == nullptr) {
-        return false;
-    }
-    std::istringstream stream(description);
-    std::string token;
-    bool nvidia = false, rtx = false;
-    while (stream >> token) {
-        nvidia = nvidia || token == "NVIDIA";
-        rtx    = rtx || token == "RTX";
-    }
-    return nvidia && rtx;
+    if (!description)
+        return nullptr;
+
+    // ggml's Vulkan device API exposes the driver description but no architecture ID.
+    static const std::regex rtx(R"(\bNVIDIA\b.*\bRTX\b)", std::regex::icase);
+    static const std::regex rdna(
+        R"(\b(RDNA\s*(3(\.5)?|4)(?!\.)|GFX1[12][0-9A-F]{2}|NAVI\s*(3[1-3]|4[48]))\b|)"
+        R"(\b(STRIX|GORGON)[ _-]?HALO\b|)"
+        R"(\bRadeon(\(TM\))?\s+(RX\s*(7\d{3}|90\d{2})[MS]?|7[468]0M|8[24689]0M|80(40|50|60|65)S|)"
+        R"(PRO\s+(W7\d{3}D?|V710)|AI PRO R9\d{3}[DS]?)\b)",
+        std::regex::icase);
+    if (std::regex_search(description, rtx))
+        return "NVIDIA RTX";
+    if (std::regex_search(description, rdna))
+        return "AMD RDNA3/3.5/4";
+    return nullptr;
 }
 
 static void build_flash_attention_probe(BackendProbeGraph& graph, ggml_backend_t backend, int length, int head_size, bool flash) {
@@ -46,7 +49,8 @@ static void build_flash_attention_probe(BackendProbeGraph& graph, ggml_backend_t
     runner_ctx.ggml_ctx = graph.ctx;
     runner_ctx.backend  = backend;
     bool used_flash     = false;
-    auto output         = ggml_ext_attention_ext(&runner_ctx, q, k, v, heads, nullptr, false, flash, 1.f, &used_flash);
+    auto output         = ggml_ext_attention_ext(&runner_ctx, q, k, v, heads, nullptr, false,
+                                                 flash ? SDAttentionType::FLASH : SDAttentionType::DEFAULT, 1.f, &used_flash);
     graph.output        = flash && !used_flash ? nullptr : output;
 }
 
@@ -78,8 +82,17 @@ bool sd_probe_flash_attention(ggml_backend_t backend, int n_threads) {
             LOG_INFO("flash attention auto: %s -> on (HIP MMA)", name);
             return true;
         }
-        if (is_vulkan_nvidia_rtx(backend)) {
-            LOG_INFO("flash attention auto: %s -> on (Vulkan NVIDIA RTX)", name);
+        if (is_backend(backend, "Vulkan")) {
+            if (const char* gpu = vulkan_flash_attention_shortcut(ggml_backend_get_device(backend))) {
+                LOG_INFO("flash attention auto: %s -> on (Vulkan %s)", name, gpu);
+                return true;
+            }
+        }
+        // On Apple GPUs the timed shapes below are far smaller than image token counts and land within run-to-run
+        // noise of the 5% margin, so the result flips between loads; at real sizes flash attention is faster and
+        // keeps the attention matrices out of memory.
+        if (is_backend(backend, "MTL")) {
+            LOG_INFO("flash attention auto: %s -> on (Metal)", name);
             return true;
         }
         std::vector<BackendProbeCase> cases;

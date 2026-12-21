@@ -1,23 +1,7 @@
 #include "backend_fit.h"
 
 #include <algorithm>
-#include <cctype>
-#include <cstddef>
-#include <cstdint>
-#include <fstream>
-#include <utility>
-#include <vector>
 
-#if defined(_WIN32)
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#elif defined(__APPLE__)
-#include <mach/mach.h>
-#endif
-
-#include "core/ggml_extend_backend.h"
 #include "core/util.h"
 #include "ggml-backend.h"
 
@@ -521,12 +505,12 @@ namespace sd::backend_fit {
             tiling_params.tile_size_w = tile_size_w * scale_factor;
             tiling_params.tile_size_h = tile_size_h * scale_factor;
             retry_mode                = tiling_params.temporal_tiling ? "spatial+temporal" : "spatial";
-            LOG_WARN("Reducing VAE decode tiles from %dx%d to %dx%d image pixels",
+            LOG_WARN("Reducing VAE tiles from %dx%d to %dx%d image pixels",
                      latent_tile_size_w * scale_factor, latent_tile_size_h * scale_factor,
                      tiling_params.tile_size_w, tiling_params.tile_size_h);
         }
 
-        LOG_WARN("VAE decode ran out of memory; retrying with %s tiling",
+        LOG_WARN("VAE ran out of memory; retrying with %s tiling",
                  retry_mode);
         return true;
     }

@@ -168,8 +168,8 @@ static json make_img_gen_defaults_json(const SDGenerationParams& defaults, const
     };
 }
 
-static json make_vid_gen_defaults_json(const SDGenerationParams& defaults, const std::string& output_format) {
-    return {
+static json make_vid_gen_defaults_json(const SDGenerationParams& defaults, const std::string& output_format, bool high_noise) {
+    json result = {
         {"prompt", defaults.prompt},
         {"negative_prompt", defaults.negative_prompt},
         {"clip_skip", defaults.clip_skip},
@@ -181,10 +181,8 @@ static json make_vid_gen_defaults_json(const SDGenerationParams& defaults, const
         {"image_preprocess", defaults.image_preprocess},
         {"ref_image_args", defaults.ref_image_args},
         {"fps", defaults.fps},
-        {"moe_boundary", defaults.moe_boundary},
         {"vace_strength", defaults.vace_strength},
         {"sample_params", make_sample_params_json(defaults.sample_params, defaults.skip_layers, defaults.custom_sigmas)},
-        {"high_noise_sample_params", make_sample_params_json(defaults.high_noise_sample_params, defaults.high_noise_skip_layers)},
         {"hires", make_hires_json(defaults)},
         {"vae_tiling_params", make_vae_tiling_json(defaults.vae_tiling_params)},
         {"cache_mode", defaults.cache_mode},
@@ -194,6 +192,15 @@ static json make_vid_gen_defaults_json(const SDGenerationParams& defaults, const
         {"output_format", output_format},
         {"output_compression", 100},
     };
+    if (high_noise) {
+        result["moe_boundary"]             = defaults.moe_boundary;
+        result["high_noise_sample_params"] = {
+            {"scheduler", defaults.high_noise_sample_params.scheduler},
+            {"sample_steps", defaults.high_noise_sample_params.sample_steps},
+            {"flow_shift", finite_number_or_null(defaults.high_noise_sample_params.flow_shift)},
+        };
+    }
+    return result;
 }
 
 static json make_img_gen_features_json() {
@@ -214,7 +221,7 @@ static json make_img_gen_features_json() {
 }
 
 /** Builds the default feature set advertised for vid_gen requests. */
-static json make_vid_gen_features_json() {
+static json make_vid_gen_features_json(bool high_noise) {
     return {
         {"init_image", true},
         {"end_image", true},
@@ -992,6 +999,7 @@ void register_sdcpp_api_endpoints(httplib::Server& svr, ServerRuntime& rt) {
     });
 
     routes.get(R"(/sdcpp/v1/jobs/([A-Za-z0-9_\-]+))", [runtime](const httplib::Request& req, httplib::Response& res) {
+        res.set_header("Cache-Control", "no-store");
         AsyncJobManager& manager = *runtime->async_job_manager;
         std::lock_guard<std::mutex> lock(manager.mutex);
         purge_expired_jobs(manager);
@@ -1014,6 +1022,7 @@ void register_sdcpp_api_endpoints(httplib::Server& svr, ServerRuntime& rt) {
     });
 
     routes.post(R"(/sdcpp/v1/jobs/([A-Za-z0-9_\-]+)/cancel)", [runtime](const httplib::Request& req, httplib::Response& res) {
+        res.set_header("Cache-Control", "no-store");
         AsyncJobManager& manager = *runtime->async_job_manager;
         std::lock_guard<std::mutex> lock(manager.mutex);
         purge_expired_jobs(manager);
@@ -1038,16 +1047,8 @@ void register_sdcpp_api_endpoints(httplib::Server& svr, ServerRuntime& rt) {
                 res.set_content(R"({"error":"job queue state changed before cancellation"})", "application/json");
                 return;
             }
-            res.status = 200;
-            res.set_content(make_async_job_json(manager, job).dump(), "application/json");
-            return;
-        }
-
-        if (job.status == AsyncJobStatus::Generating) {
+        } else if (job.status == AsyncJobStatus::Generating) {
             job.cancel_requested.store(true);
-            res.status = 200;
-            res.set_content(make_async_job_json(manager, job).dump(), "application/json");
-            return;
         }
 
         res.status = 200;

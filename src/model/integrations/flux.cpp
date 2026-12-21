@@ -1,5 +1,6 @@
 #include "model/diffusion/flux.hpp"
 #include "conditioning/conditioner.hpp"
+#include "conditioning/llm_conditioner.h"
 #include "model/integrations/flux.hpp"
 #include "model_definition.h"
 #include "pipeline/model_builders.h"
@@ -21,7 +22,6 @@ static bool build_flux(const sd::model_builders::Context& ctx, const TokenizerCo
         result.conditioner = std::make_shared<LLMEmbedder>(ctx.backends.runtime_backend(SDBackendModule::TE),
                                                            tensor_storage_map,
                                                            version,
-                                                           "",
                                                            false,
                                                            weight_manager,
                                                            tokenizers);

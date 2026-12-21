@@ -1,5 +1,7 @@
 #include "runtime.h"
 
+#include "common/media_io.h"
+
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -234,26 +236,18 @@ std::string normalize_output_format(std::string output_format) {
 }
 
 std::vector<std::string> supported_img_output_formats(bool allow_webp) {
-    std::vector<std::string> formats = {"png", "jpeg"};
-#ifdef SD_USE_WEBP
-    if (allow_webp) {
-        formats.push_back("webp");
-    }
-#else
-    (void)allow_webp;
-#endif
+    auto formats = media_output_formats("image");
+    if (!allow_webp)
+        formats.erase(std::remove(formats.begin(), formats.end(), "webp"), formats.end());
+    if (formats.empty())
+        return {"png", "jpeg"};
     return formats;
 }
 
 std::vector<std::string> supported_vid_output_formats() {
-    std::vector<std::string> formats;
-#ifdef SD_USE_WEBM
-    formats.push_back("webm");
-#endif
-#ifdef SD_USE_WEBP
-    formats.push_back("webp");
-#endif
-    formats.push_back("avi");
+    auto formats = media_output_formats("video");
+    if (formats.empty())
+        return {"avi"};
     return formats;
 }
 
@@ -305,40 +299,11 @@ bool assign_output_options(VidGenJobRequest& request,
     request.output_format      = normalize_output_format(std::move(output_format));
     request.output_compression = std::clamp(output_compression, 0, 100);
 
-    if (request.output_format == "avi") {
+    const auto formats = supported_vid_output_formats();
+    if (std::find(formats.begin(), formats.end(), request.output_format) != formats.end())
         return true;
-    }
-
-    if (request.output_format == "webm") {
-#ifdef SD_USE_WEBM
-        return true;
-#else
         error_message = valid_vid_output_formats_message();
         return false;
-#endif
-    }
-
-    if (request.output_format == "webp") {
-#ifdef SD_USE_WEBP
-        return true;
-#else
-        error_message = valid_vid_output_formats_message();
-        return false;
-#endif
-    }
-
-    error_message = valid_vid_output_formats_message();
-    return false;
-}
-
-std::string video_mime_type(const std::string& output_format) {
-    if (output_format == "webm") {
-        return "video/webm";
-    }
-    if (output_format == "webp") {
-        return "image/webp";
-    }
-    return "video/x-msvideo";
 }
 
 bool runtime_supports_generation_mode(const ServerRuntime& runtime, SDMode mode) {
@@ -365,12 +330,13 @@ ArgOptions SDSvrParams::get_options() {
     ArgOptions options;
 
     options.string_options = {
-        {"-l", "--listen-ip", "server listen ip (default: 127.0.0.1)", 0, &listen_ip},
+        {"-l", "--listen-ip", "server listen ip, or a unix socket path ending in .sock (default: 127.0.0.1)", 0,
+         &listen_ip},
         {"", "--serve-html-path", "path to HTML file to serve at root (optional)", 0, &serve_html_path},
     };
 
     options.int_options = {
-        {"", "--listen-port", "server listen port (default: 1234)", &listen_port},
+        {"", "--listen-port", "server listen port, ignored for unix sockets (default: 1234)", &listen_port},
         {"", "--max-pending-jobs",
          "maximum number of pending async jobs (default: 64)",
          &max_pending_jobs},
@@ -381,6 +347,7 @@ ArgOptions SDSvrParams::get_options() {
 
     options.bool_options = {
         {"", "--color", "colors the logging tags according to level", true, &color},
+        {"", "--no-media-view", "disable media file viewing", false, &media_view},
     };
 
     auto on_help_arg = [&](int, const char**, int, bool& valid) {
@@ -399,8 +366,15 @@ ArgOptions SDSvrParams::get_options() {
              return 1;
          }},
     };
+    download.add_options(options);
     add_log_options(options, log_level);
     return options;
+}
+
+bool is_unix_socket_path(const std::string& address) {
+    const std::string suffix = ".sock";
+    return address.size() >= suffix.size() &&
+           address.compare(address.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
 
 bool SDSvrParams::validate() {
@@ -409,7 +383,7 @@ bool SDSvrParams::validate() {
         return false;
     }
 
-    if (listen_port < 0 || listen_port > 65535) {
+    if (!is_unix_socket_path(listen_ip) && (listen_port < 0 || listen_port > 65535)) {
         LOG_ERROR("error: listen_port should be in the range [0, 65535]");
         return false;
     }
@@ -432,10 +406,7 @@ bool SDSvrParams::validate() {
 }
 
 bool SDSvrParams::resolve_and_validate() {
-    if (!validate()) {
-        return false;
-    }
-    return true;
+    return validate() && load_api_keys();
 }
 
 std::string SDSvrParams::to_string() const {

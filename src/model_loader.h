@@ -43,6 +43,7 @@ public:
     using FileId       = uint64_t;
     using FileVersions = std::map<FileId, uint64_t>;
     enum class FileScope { Catalog,
+                           Overlay,
                            Isolated };
 
 private:
@@ -75,7 +76,6 @@ private:
     static bool file_unchanged(const FileStamp& stamp);
     bool parse_file(const std::string& path, const std::string& prefix);
     bool add_file_impl(const std::string& path, const std::string& prefix, FileId* id, bool force, FileScope scope);
-    ModelLoader file_reader(FileId id, SDVersion version) const;
     void rebuild_catalog();
     void invalidate_file_data();
 
@@ -106,6 +106,7 @@ public:
     uint64_t file_revision(FileId id) const;
     std::string file_path(FileId id) const;
     std::map<std::string, std::string> file_metadata(FileId id) const;
+    ModelLoader file_reader(FileId id, SDVersion version) const;
     String2TensorStorage file_tensors(FileId id) const;
     String2TensorStorage file_tensors(FileId id, SDVersion version) const;
     bool load_file_tensors(FileId id, SDVersion version, on_new_tensor_cb_t callback, const std::set<std::string>& names, bool use_mmap = false) const;
@@ -136,6 +137,7 @@ public:
                                               bool writable                        = true,
                                               ggml_backend_dev_t device            = nullptr);
     std::vector<ggml_backend_buffer_t> get_device_mmap_buffers() const;
+    bool is_mmap_buffer(ggml_backend_buffer_t buffer) const;
     bool load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
                       bool use_mmap                                    = false,
                       const std::set<std::string>* target_tensor_names = nullptr,

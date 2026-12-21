@@ -3,20 +3,10 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
-#include <iterator>
-#include <mutex>
-#include <tuple>
+#include <set>
 #include <unordered_set>
 
-#include "core/ggml_extend_backend.h"
 #include "core/util.h"
-#include "model/adapter/lora.hpp"
-
-static size_t aligned_offset(const void* buffer, size_t offset, size_t alignment) {
-    GGML_ASSERT(alignment != 0 && (alignment & (alignment - 1)) == 0);
-    size_t align = (alignment - ((reinterpret_cast<uintptr_t>(buffer) + offset) % alignment)) % alignment;
-    return offset + align;
-}
 
 static bool lora_specs_equal(const std::vector<ModelManager::LoraSpec>& lhs,
                              const std::vector<ModelManager::LoraSpec>& rhs) {
@@ -36,79 +26,16 @@ static bool lora_specs_equal(const std::vector<ModelManager::LoraSpec>& lhs,
     return true;
 }
 
-static std::string lora_id(const ModelManager::LoraSpec& lora) {
-    return lora.is_high_noise ? "|high_noise|" + lora.path : lora.path;
-}
-
-static bool backend_supports_host_buffer(ggml_backend_t backend) {
-    if (backend == nullptr) {
-        return false;
-    }
-    if (sd_backend_is_cpu(backend)) {
-        return true;
-    }
-    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
-    if (dev == nullptr) {
-        return false;
-    }
-    ggml_backend_dev_props props;
-    ggml_backend_dev_get_props(dev, &props);
-    return props.caps.buffer_from_host_ptr;
-}
-
-static bool device_supports_param_op(ggml_backend_dev_t device,
-                                     ggml_tensor* weight,
-                                     enum ggml_op op,
-                                     ggml_backend_buffer_type_t buft) {
-    if (op == GGML_OP_NONE) {
-        return true;
-    }
-    if (device == nullptr || weight == nullptr || buft == nullptr || weight->buffer != nullptr) {
-        return false;
-    }
-
-    ggml_init_params params;
-    params.mem_size   = ggml_tensor_overhead() * 2;
-    params.mem_buffer = nullptr;
-    params.no_alloc   = true;
-    ggml_context* ctx = ggml_init(params);
-    if (ctx == nullptr) {
-        return false;
-    }
-
-    ggml_tensor* op_tensor = nullptr;
-    if (op == GGML_OP_GET_ROWS) {
-        ggml_tensor* indices = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
-        op_tensor            = ggml_get_rows(ctx, weight, indices);
-    } else if (op == GGML_OP_CUSTOM) {
-        op_tensor         = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
-        op_tensor->op     = op;
-        op_tensor->src[0] = weight;
-    }
-    if (op_tensor == nullptr) {
-        ggml_free(ctx);
-        return false;
-    }
-
-    weight->buffer = ggml_backend_buft_alloc_buffer(buft, 0);
-    if (weight->buffer == nullptr) {
-        ggml_free(ctx);
-        return false;
-    }
-    bool supported = ggml_backend_dev_supports_op(device, op_tensor);
-    ggml_backend_buffer_free(weight->buffer);
-    weight->buffer = nullptr;
-    ggml_free(ctx);
-    return supported;
+ModelManager::ModelManager() {
+    residency_.add_resource(default_resource_);
 }
 
 ModelManager::~ModelManager() {
-    release_all();
-    release_prefetch();
+    residency_.release_all();
 }
 
 void ModelManager::set_common_ignore_tensors(std::set<std::string> ignore_tensors) {
-    common_ignore_tensors_ = std::move(ignore_tensors);
+    residency_.set_ignored_prefixes(std::move(ignore_tensors));
 }
 
 bool ModelManager::prepare_lora_sources(std::vector<LoraSpec>& loras) {
@@ -245,7 +172,7 @@ bool ModelManager::register_param_tensors(ModelComponent component,
         if (tensor == nullptr) {
             continue;
         }
-        if (tensor_states_by_tensor_.count(tensor) != 0 || !new_tensors.insert(tensor).second) {
+        if (store().tensor_index().count(tensor) != 0 || !new_tensors.insert(tensor).second) {
             LOG_ERROR("model manager tensor name '%s' is already registered", name.c_str());
             return false;
         }
@@ -290,7 +217,7 @@ bool ModelManager::unregister_param_tensors(ModelComponent component, size_t* re
         if (state->component == component)
             states.insert(state.get());
     }
-    return unregister_tensor_states(states, registered_tensor_size);
+    return residency_.unregister(states, registered_tensor_size);
 }
 
 bool ModelManager::unregister_param_tensors(const std::vector<ggml_tensor*>& tensors) {
@@ -425,7 +352,7 @@ bool ModelManager::validate_registered_tensors() {
 
 bool ModelManager::validate_param_tensors(const std::vector<ggml_tensor*>& tensors) {
     std::vector<TensorState*> states;
-    if (!resolve_required_tensor_states(tensors, states)) {
+    if (!residency_.resolve(tensors, states)) {
         return false;
     }
     for (auto* state : states) {

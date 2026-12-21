@@ -11,7 +11,6 @@ static bool build_krea2(const sd::model_builders::Context& ctx, const TokenizerC
     result.conditioner             = std::make_shared<LLMEmbedder>(ctx.backends.runtime_backend(SDBackendModule::TE),
                                                                    tensor_storage_map,
                                                                    version,
-                                                                   "",
                                                                    true,
                                                                    weight_manager,
                                                                    tokenizers);
