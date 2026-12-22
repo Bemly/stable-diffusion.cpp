@@ -2,7 +2,6 @@
 #include "conditioning/llm_conditioner.h"
 #include "model_build_context.h"
 #include "model_definition.h"
-#include "pipeline/model_builders.h"
 
 static bool build_pid(const sd::model_builders::Context& ctx, const TokenizerConfig& tokenizers, sd::model_builders::CoreRunners& result) {
     const auto* sd_ctx_params      = &ctx.params;
@@ -34,6 +33,7 @@ const std::vector<ModelDefinition>& pid_definitions() {
             definition.version                        = VERSION_PID;
             definition.geometry                       = {1, 3, 3};
             definition.name                           = "PiD";
+            definition.id                             = "pid";
             definition.traits.is_dit                  = true;
             definition.traits.vae_format_override     = true;
             definition.sampling                       = {FLOW_PRED, 1.5f};

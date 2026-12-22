@@ -760,13 +760,6 @@ bool sd_backend_supports_conv_implicit_gemm(ggml_backend_t backend, bool conv3d)
     if (sd_backend_is(backend, "Vulkan") || sd_backend_is(backend, "MUSA")) {
         return true;
     }
-    // Metal Conv2d/Conv3d are implicit GEMM on GPUs without simdgroup matrix (AMD/Intel Macs);
-    // Apple GPUs keep the naive kernels there.
-    if (sd_backend_is(backend, "MTL")) {
-        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
-        const char* desc       = dev != nullptr ? ggml_backend_dev_description(dev) : nullptr;
-        return desc != nullptr && lower_copy(desc).find("apple") == std::string::npos;
-    }
     // CUDA/HIP Conv3d also implements SIMT implicit GEMM; Conv2d requires MMA.
     if (conv3d) {
         return sd_backend_is(backend, "CUDA") || sd_backend_is(backend, "ROCm");
@@ -1208,6 +1201,15 @@ ggml_backend_t SDBackendManager::runtime_backend(SDBackendModule module) {
     return init_cached_backend(primary_device_name(runtime_assignment_.get(module)));
 }
 
+ggml_backend_t SDBackendManager::existing_backend(ggml_backend_dev_t device) const {
+    const auto& backends = shared_backends_ ? *shared_backends_ : backends_;
+    for (const auto& entry : backends) {
+        if (ggml_backend_get_device(entry.second.get()) == device)
+            return entry.second.get();
+    }
+    return nullptr;
+}
+
 std::vector<ggml_backend_t> SDBackendManager::runtime_backends(SDBackendModule module) {
     std::vector<ggml_backend_t> backends;
     for (const std::string& name : split_device_list(runtime_assignment_.get(module))) {
@@ -1422,13 +1424,14 @@ bool SDBackendManager::validate(std::string* error) const {
 }
 
 ggml_backend_t SDBackendManager::init_cached_backend(const std::string& name) {
+    auto& backends         = shared_backends_ ? *shared_backends_ : backends_;
     std::string resolved   = sd_backend_resolve_name(name);
     std::string key        = lower_copy(resolved);
     ggml_backend_t backend = nullptr;
 
     if (!key.empty()) {
-        auto it = backends_.find(key);
-        if (it != backends_.end()) {
+        auto it = backends.find(key);
+        if (it != backends.end()) {
             return it->second.get();
         }
     } else if (!is_default_backend_token(name)) {
@@ -1447,15 +1450,15 @@ ggml_backend_t SDBackendManager::init_cached_backend(const std::string& name) {
         actual_key = !key.empty() ? key : lower_copy(trim_copy(name));
     }
 
-    auto it = backends_.find(actual_key);
-    if (it != backends_.end()) {
+    auto it = backends.find(actual_key);
+    if (it != backends.end()) {
         ggml_backend_free(backend);
         return it->second.get();
     }
 
     SDBackendHandle handle(backend);
     sd_ggml_register_extensions(backend);
-    backends_.emplace(actual_key, std::move(handle));
+    backends.emplace(actual_key, std::move(handle));
     return backend;
 }
 

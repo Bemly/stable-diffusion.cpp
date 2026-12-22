@@ -1,6 +1,7 @@
 #include "model_manager.h"
 
 #include <algorithm>
+#include <string_view>
 
 #include "core/util.h"
 #include "weights/sources.h"
@@ -61,14 +62,14 @@ bool ModelManager::set_loader(Resource& resource, ModelLoader loader) {
         auto key   = std::make_pair(state.source_file, state.source_version);
         auto found = scoped.find(key);
         if (found == scoped.end())
-            found = scoped.emplace(key, model_sources_.count(key.first) != 0
-                                            ? source_loader(key.first).file_tensors(key.first, key.second)
+            found = scoped.emplace(key, resource.model_sources_.count(key.first) != 0
+                                            ? source_loader(resource, key.first).file_tensors(key.first, key.second)
                                             : loader.file_tensors(key.first, key.second))
                         .first;
         return found->second;
     };
     bool lora_changed = false;
-    for (const auto& spec : loras_) {
+    for (const auto& spec : resource.loras_) {
         lora_changed |= loader.file_revision(spec.file_id) != spec.file_revision;
     }
     std::unordered_set<TensorState*> changed;
@@ -91,15 +92,16 @@ bool ModelManager::set_loader(Resource& resource, ModelLoader loader) {
         for (auto& spec : resource.loras_)
             spec.file_revision = loader.file_revision(spec.file_id);
     }
-    model_loader_ = std::move(loader);
-    model_loader_.set_n_threads(n_threads_);
+    resource.model_loader_ = std::move(loader);
+    resource.model_loader_.set_n_threads(resource.n_threads_);
     return true;
 }
 
 bool ModelManager::add_file(const std::string& path, const std::string& prefix, ModelLoader::FileId* id, bool force) {
-    ModelLoader candidate = model_loader_;
+    const auto& resource  = default_resource_;
+    ModelLoader candidate = resource.model_loader_;
     ModelLoader::FileId added_id;
-    if (!candidate.add_file(path, prefix, &added_id, force) || !set_loader(std::move(candidate))) {
+    if (!candidate.add_file(path, prefix, &added_id, force) || !set_loader(default_resource_, std::move(candidate))) {
         return false;
     }
     if (id != nullptr) {
@@ -108,17 +110,19 @@ bool ModelManager::add_file(const std::string& path, const std::string& prefix, 
     return true;
 }
 
-bool ModelManager::del_file(ModelLoader::FileId id) {
-    ModelLoader candidate = model_loader_;
-    return candidate.del_file(id) && set_loader(std::move(candidate));
+bool ModelManager::del_file(Resource& resource, ModelLoader::FileId id) {
+    ModelLoader candidate = resource.model_loader_;
+    return candidate.del_file(id) && set_loader(resource, std::move(candidate));
 }
 
 bool ModelManager::refresh_files() {
-    ModelLoader candidate = model_loader_;
-    return candidate.refresh_files() && set_loader(std::move(candidate));
+    const auto& resource  = default_resource_;
+    ModelLoader candidate = resource.model_loader_;
+    return candidate.refresh_files() && set_loader(default_resource_, std::move(candidate));
 }
 
 ModelLoader::FileVersions ModelManager::source_versions(const std::set<ModelComponent>& components, const ModelLoader& loader) const {
+    const auto& resource = default_resource_;
     ModelLoader::FileVersions versions;
     const auto& sources = loader.get_tensor_storage_map();
     for (const auto& state : store().tensor_states()) {
@@ -126,8 +130,8 @@ ModelLoader::FileVersions ModelManager::source_versions(const std::set<ModelComp
             continue;
         }
         if (state->source_file != 0) {
-            versions[state->source_file] = model_sources_.count(state->source_file) != 0
-                                               ? source_loader(state->source_file).file_revision(state->source_file)
+            versions[state->source_file] = resource.model_sources_.count(state->source_file) != 0
+                                               ? source_loader(resource, state->source_file).file_revision(state->source_file)
                                                : loader.file_revision(state->source_file);
             continue;
         }
@@ -138,7 +142,7 @@ ModelLoader::FileVersions ModelManager::source_versions(const std::set<ModelComp
     return versions;
 }
 
-size_t ModelManager::registered_params_size(const std::set<ModelComponent>& components) const {
+size_t ModelManager::registered_params_size(const Resource& resource, const std::set<ModelComponent>& components) const {
     size_t bytes = 0;
     std::unordered_set<const ggml_tensor*> seen;
     for (const auto& state : store().tensor_states()) {
@@ -149,24 +153,24 @@ size_t ModelManager::registered_params_size(const std::set<ModelComponent>& comp
     return bytes;
 }
 
-const ModelLoader& ModelManager::source_loader(ModelLoader::FileId file) const {
-    auto found = model_sources_.find(file);
-    return found == model_sources_.end() ? model_loader_ : found->second;
+const ModelLoader& ModelManager::source_loader(const Resource& resource, ModelLoader::FileId file) {
+    auto found = resource.model_sources_.find(file);
+    return found == resource.model_sources_.end() ? resource.model_loader_ : found->second;
 }
 
-ModelLoader::FileId ModelManager::register_model_source(ModelLoader loader) {
+ModelLoader::FileId ModelManager::register_model_source(Resource& resource, ModelLoader loader) {
     const auto versions = loader.file_versions();
     if (versions.size() != 1) {
         LOG_ERROR("a model source must contain exactly one root model file");
         return 0;
     }
     const auto file = versions.begin()->first;
-    if (model_loader_.file_revision(file) != 0 || model_sources_.count(file) != 0) {
+    if (resource.model_loader_.file_revision(file) != 0 || resource.model_sources_.count(file) != 0) {
         LOG_ERROR("model source is already registered");
         return 0;
     }
-    loader.set_n_threads(n_threads_);
-    model_sources_.emplace(file, std::move(loader));
+    loader.set_n_threads(resource.n_threads_);
+    resource.model_sources_.emplace(file, std::move(loader));
     return file;
 }
 
@@ -177,5 +181,5 @@ bool ModelManager::unregister_model_source(Resource& resource, ModelLoader::File
         LOG_ERROR("cannot unregister a model source while its weights are registered");
         return false;
     }
-    return model_sources_.erase(file) != 0;
+    return resource.model_sources_.erase(file) != 0;
 }

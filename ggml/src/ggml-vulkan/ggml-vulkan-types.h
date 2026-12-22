@@ -302,8 +302,11 @@ struct ggml_backend_vk_buffer_type_context {
 
 struct vk_command_buffer {
     vk::CommandBuffer buf;
-    uint64_t use_counter = 0;
     bool in_use = false;
+    std::shared_ptr<struct vk_event> completion;
+    uint64_t completion_value = 0;
+    // The producer can retire before this command buffer consumes its wait.
+    std::vector<std::shared_ptr<struct vk_event>> waits;
 };
 
 struct vk_queue;
@@ -688,8 +691,10 @@ class vk_memory_logger;
 struct vk_device_struct {
     std::recursive_mutex mutex;
     std::mutex queue_submit_mutex;
+    static constexpr size_t default_buffer_cache_limit = size_t(1024) * 1024 * 1024;
     bool buffer_cache_enabled = false;
     size_t buffer_cache_bytes = 0;
+    size_t buffer_cache_limit = default_buffer_cache_limit;
     size_t backend_count = 0;
     std::vector<vk_buffer> buffer_cache;
 
@@ -1054,6 +1059,7 @@ struct vk_device_struct {
     vk_buffer sync_staging;
 
     ggml_backend_buffer_type buffer_type;
+    ggml_backend_buffer_type host_buffer_type;
 
     bool disable_fusion;
     std::atomic<bool> fusion_stats_enabled {false};
@@ -1127,6 +1133,8 @@ struct vk_semaphore {
 };
 
 struct vk_event {
+    vk::Device device;
+    ~vk_event();
     bool timeline_only = false;
     std::vector<vk::Event> events_free; // Events available for reuse
     std::vector<vk::Event> events_submitted; // Events that are fully submitted and can be reused on next synchronize
@@ -1134,8 +1142,6 @@ struct vk_event {
     bool has_event;
 
     vk_semaphore tl_semaphore;
-    vk_command_buffer* cmd_buffer = nullptr;
-    uint64_t cmd_buffer_use_counter = 0;
 };
 
 struct vk_submission {
@@ -1403,6 +1409,7 @@ struct ggml_backend_vk_buffer_context {
 struct vk_host_allocation {
     void *    base = nullptr;
     size_t    size = 0;
+    bool      portable = false;
     vk_buffer views[GGML_VK_MAX_DEVICES];  // indexed by device->idx; null = not (yet) mapped here
 };
 

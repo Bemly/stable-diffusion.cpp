@@ -2,7 +2,6 @@
 #include "conditioning/llm_conditioner.h"
 #include "model_build_context.h"
 #include "model_definition.h"
-#include "pipeline/model_builders.h"
 
 static bool build_z_image(const sd::model_builders::Context& ctx, const TokenizerConfig& tokenizers, sd::model_builders::CoreRunners& result) {
     const auto* sd_ctx_params      = &ctx.params;
@@ -35,6 +34,7 @@ const std::vector<ModelDefinition>& z_image_definitions() {
             definition.version                        = VERSION_Z_IMAGE;
             definition.geometry                       = {1, 16, 3};
             definition.name                           = "Z-Image";
+            definition.id                             = "z_image";
             definition.traits.is_dit                  = true;
             definition.traits.vae_kind                = ModelVAEKind::FLUX;
             definition.sampling                       = {FLOW_PRED, 3.f};

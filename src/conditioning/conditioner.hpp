@@ -11,7 +11,10 @@
 #include <stdexcept>
 #include "conditioning/conditioner.h"
 #include "conditioning/prompt_input.h"
+#include "conditioning/prompt_templates.h"
+#include "conditioning/textual_inversion.h"
 #include "core/ggml_tensor_utils.h"
+#include "core/image_geometry.h"
 #include "core/image_tensor.h"
 
 #include "core/tensor_ggml.hpp"
@@ -20,6 +23,7 @@
 #include "model/te/clip.hpp"
 #include "model/te/llada_image_te.hpp"
 #include "model/te/llm.hpp"
+#include "model/te/ltx_connector.hpp"
 #include "model/te/ming_image_te.hpp"
 #include "model/te/t5.hpp"
 #include "model_loader.h"
@@ -171,30 +175,8 @@ struct FrozenCLIPEmbedderWithCustomWords : public Conditioner {
         ggml_type embd2_type = text_model2 ? text_model2->model.get_token_embed_weight()->type : embd_type;
         int64_t hidden_size  = text_model->model.hidden_size;
         int64_t hidden_size2 = text_model2 ? text_model2->model.hidden_size : 0;
-        auto on_load         = [&](const TensorStorage& tensor_storage, ggml_tensor** dst_tensor) {
-            if (tensor_storage.ne[0] == hidden_size) {
-                embd = ggml_new_tensor_2d(embd_ctx.get(), embd_type, hidden_size, tensor_storage.n_dims > 1 ? tensor_storage.ne[1] : 1);
-                if (embd == nullptr) {
-                    return false;
-                }
-                *dst_tensor = embd;
-            } else if (text_model2) {
-                if (tensor_storage.ne[0] == hidden_size2) {
-                    embd2 = ggml_new_tensor_2d(embd_ctx.get(), embd2_type, hidden_size2, tensor_storage.n_dims > 1 ? tensor_storage.ne[1] : 1);
-                    if (embd2 == nullptr) {
-                        return false;
-                    }
-                    *dst_tensor = embd2;
-                } else {
-                    LOG_VERBOSE("embedding skipped, wrong hidden size, got %i, expected %i or %i", tensor_storage.ne[0], hidden_size, hidden_size2);
-                }
-            } else {
-                LOG_VERBOSE("embedding skipped, wrong hidden size, got %i, expected %i", tensor_storage.ne[0], hidden_size);
-            }
-            return true;
-        };
-        model_loader.set_n_threads(1);
-        if (!model_loader.load_tensors(on_load)) {
+        if (!sd::read_textual_inversion(model_loader, embd_ctx.get(), hidden_size, hidden_size2,
+                                        embd_type, embd2_type, embd, embd2)) {
             LOG_ERROR("embedding '%s' failed", embd_name.c_str());
             return false;
         }
@@ -258,9 +240,14 @@ struct FrozenCLIPEmbedderWithCustomWords : public Conditioner {
     }
 
     std::pair<std::vector<int>, std::vector<float>> tokenize(std::string text,
-                                                             size_t min_length          = 0,
-                                                             size_t max_length          = 0,
-                                                             bool allow_overflow_expand = true) {
+                                                             size_t min_length                     = 0,
+                                                             size_t max_length                     = 0,
+                                                             bool allow_overflow_expand            = true,
+                                                             const sd::PromptInput* input          = nullptr,
+                                                             const sd::TextualInversion* inversion = nullptr) {
+        sd::PromptInputTemplate prompt_template(input);
+        if (input)
+            text = prompt_template.text;
         auto parsed_attention = parse_prompt_attention(text);
 
         {
@@ -299,7 +286,20 @@ struct FrozenCLIPEmbedderWithCustomWords : public Conditioner {
             }
 
             std::vector<int> curr_tokens;
-            if (!tokenizer->encode(curr_text, curr_tokens, on_new_token_cb)) {
+            if (inversion) {
+                for (const auto& part : prompt_template.expand(curr_text)) {
+                    if (part.type == sd::PromptPart::Type::TEXT) {
+                        std::vector<int> text_tokens;
+                        if (!tokenizer->encode(part.content, text_tokens))
+                            return {};
+                        curr_tokens.insert(curr_tokens.end(), text_tokens.begin(), text_tokens.end());
+                    } else if (part.type == sd::PromptPart::Type::EMBEDDING) {
+                        const auto& range = inversion->token_ranges.at(part.content);
+                        for (int i = range.first; i < range.second; ++i)
+                            curr_tokens.push_back(text_model->model.vocab_size + i);
+                    }
+                }
+            } else if (!tokenizer->encode(curr_text, curr_tokens, on_new_token_cb)) {
                 return {};
             }
             tokens.insert(tokens.end(), curr_tokens.begin(), curr_tokens.end());
@@ -362,8 +362,11 @@ struct FrozenCLIPEmbedderWithCustomWords : public Conditioner {
                                                                max_token_idx,
                                                                false,
                                                                clip_skip,
-                                                               false);
-                GGML_ASSERT(!chunk_hidden_states.empty());
+                                                               false,
+                                                               inversion ? &inversion->first : nullptr);
+                if (chunk_hidden_states.empty()) {
+                    return {};
+                }
                 if (sd_version_is_sdxl(version)) {
                     auto chunk_hidden_states2 = text_model2->compute(n_threads,
                                                                      input_ids2,
@@ -372,8 +375,11 @@ struct FrozenCLIPEmbedderWithCustomWords : public Conditioner {
                                                                      max_token_idx,
                                                                      false,
                                                                      clip_skip,
-                                                                     false);
-                    GGML_ASSERT(!chunk_hidden_states2.empty());
+                                                                     false,
+                                                                     inversion ? &inversion->second : nullptr);
+                    if (chunk_hidden_states2.empty()) {
+                        return {};
+                    }
                     chunk_hidden_states = sd::ops::concat(chunk_hidden_states, chunk_hidden_states2, 0);
 
                     if (chunk_idx == 0) {
@@ -384,8 +390,11 @@ struct FrozenCLIPEmbedderWithCustomWords : public Conditioner {
                                                       max_token_idx,
                                                       true,
                                                       clip_skip,
-                                                      false);
-                        GGML_ASSERT(!pooled.empty());
+                                                      false,
+                                                      inversion ? &inversion->second : nullptr);
+                        if (pooled.empty()) {
+                            return {};
+                        }
                     }
                 }
                 chunk_hidden_states = sd::apply_token_weights(std::move(chunk_hidden_states), chunk_weights);
@@ -437,7 +446,11 @@ struct FrozenCLIPEmbedderWithCustomWords : public Conditioner {
 
     SDCondition get_learned_condition(int n_threads,
                                       const ConditionerParams& conditioner_params) override {
-        auto tokens_and_weights = tokenize(conditioner_params.text, text_model->model.n_token, text_model->model.n_token, true);
+        const auto* inversion = conditioner_params.textual_inversion.get();
+        if (inversion)
+            conditioner_params.textual_inversion->load(text_model->model.hidden_size, text_model2 ? text_model2->model.hidden_size : 0);
+        auto tokens_and_weights = tokenize(conditioner_params.text, text_model->model.n_token, text_model->model.n_token, true,
+                                           inversion ? conditioner_params.prompt_input : nullptr, inversion);
         if (tokens_and_weights.first.empty()) {
             return {};
         }
@@ -449,7 +462,7 @@ struct FrozenCLIPEmbedderWithCustomWords : public Conditioner {
                                             conditioner_params.clip_skip,
                                             conditioner_params.width,
                                             conditioner_params.height,
-                                            conditioner_params.zero_out_masked);
+                                            conditioner_params.zero_out_masked, inversion);
     }
 };
 
@@ -831,7 +844,8 @@ struct SD3CLIPEmbedder : public Conditioner {
                                                     true,
                                                     clip_skip,
                                                     false);
-                    GGML_ASSERT(!pooled_l.empty());
+                    if (pooled_l.empty())
+                        return {};
                 }
             } else {
                 chunk_hidden_states_l = sd::Tensor<float>::zeros({768, static_cast<int64_t>(chunk_len), 1});
@@ -875,7 +889,8 @@ struct SD3CLIPEmbedder : public Conditioner {
                                                     true,
                                                     clip_skip,
                                                     false);
-                    GGML_ASSERT(!pooled_g.empty());
+                    if (pooled_g.empty())
+                        return {};
                 }
             } else {
                 chunk_hidden_states_g = sd::Tensor<float>::zeros({1280, static_cast<int64_t>(chunk_len), 1});
@@ -1584,14 +1599,8 @@ struct MiniT2IConditioner : public Conditioner {
         if (!tokenizer.encode(conditioner_params.text, tokens)) {
             return {};
         }
-        if (tokens.size() > prompt_length) {
-            tokens.resize(prompt_length);
-        }
-        std::vector<float> mask(tokens.size(), 1.0f);
-        while (tokens.size() < prompt_length) {
-            tokens.push_back(tokenizer.PAD_TOKEN_ID);
-            mask.push_back(0.0f);
-        }
+        std::vector<float> mask;
+        tokenizer.pad_tokens(tokens, nullptr, &mask, prompt_length, prompt_length, false);
 
         sd::Tensor<int32_t> input_ids({static_cast<int64_t>(tokens.size())}, tokens);
         std::vector<float> t5_mask(mask.size(), 0.0f);
@@ -1602,7 +1611,8 @@ struct MiniT2IConditioner : public Conditioner {
                                                       input_ids,
                                                       sd::Tensor<float>::from_vector(t5_mask),
                                                       false);
-        GGML_ASSERT(!hidden_states.empty());
+        if (hidden_states.empty())
+            return {};
         result.c_crossattn = std::move(hidden_states);
         result.c_vector    = sd::Tensor<float>::from_vector(mask);
         return result;
@@ -1610,6 +1620,8 @@ struct MiniT2IConditioner : public Conditioner {
 };
 
 struct SenseNovaU1Conditioner : public Conditioner {
+    bool supports_prompt_formatting() const override { return true; }
+
     static constexpr size_t kMaxPromptTokens = 12288;
     SenseNovaU1Tokenizer tokenizer;
 
@@ -1619,37 +1631,9 @@ struct SenseNovaU1Conditioner : public Conditioner {
 
     void for_each_runner(const std::function<void(GGMLRunner&)>&) override {}
 
-    static std::string build_query(const std::string& text, bool is_negative) {
-        static const std::string kSystemMessage =
-            "You are an image generation and editing assistant that accurately understands and executes user intent.\n\n"
-            "You support two modes:\n\n1. Think Mode:\nIf the task requires reasoning, you MUST start with a "
-            "<think></think> block. Put all reasoning inside the block using plain text. DO NOT include any image tags. "
-            "Keep it reasonable and directly useful for producing the final image.\n\n2. Non-Think Mode:\nIf no reasoning "
-            "is needed, directly produce the final image.\n\nTask Types:\n\nA. Text-to-Image Generation:\n- Generate a "
-            "high-quality image based on the user's description.\n- Ensure visual clarity, semantic consistency, and "
-            "completeness.\n- DO NOT introduce elements that contradict or override the user's intent.\n\nB. Image Editing:\n"
-            "- Use the provided image(s) as input or reference for modification or transformation.\n- The result can be an "
-            "edited image or a new image based on the reference(s).\n- Preserve all unspecified attributes unless explicitly "
-            "changed.\n\nGeneral Rules:\n- For any visible text in the image, follow the language specified for the rendered "
-            "text in the user's description, not the language of the prompt. If no language is specified, use the user's input "
-            "language.";
-
-        std::string query;
-        if (!is_negative) {
-            query += "<|im_start|>system\n";
-            query += kSystemMessage;
-            query += "<|im_end|>\n";
-        }
-        query += "<|im_start|>user\n";
-        query += text;
-        query += "<|im_end|>\n<|im_start|>assistant\n";
-        query += is_negative ? "<img>" : "<think>\n\n</think>\n\n<img>";
-        return query;
-    }
-
-    SDCondition tokenize_condition(const std::string& text, bool is_negative) {
+    SDCondition tokenize_condition(const std::string& text) {
         std::vector<int> tokens;
-        if (!tokenizer.encode(build_query(text, is_negative), tokens)) {
+        if (!tokenizer.encode(text, tokens)) {
             return {};
         }
         if (tokens.empty() || tokens.size() > kMaxPromptTokens) {
@@ -1667,15 +1651,14 @@ struct SenseNovaU1Conditioner : public Conditioner {
     SDCondition get_learned_condition(int n_threads,
                                       const ConditionerParams& conditioner_params) override {
         SD_UNUSED(n_threads);
-        return tokenize_condition(conditioner_params.text, false);
-    }
-
-    SDCondition get_unconditional_condition(const std::string& text) {
-        return tokenize_condition(text, true);
+        return tokenize_condition(conditioner_params.raw ? conditioner_params.text
+                                                         : sd::prompt_templates::sensenova_u1(conditioner_params.text, conditioner_params.system_prompt));
     }
 };
 
 struct AnimaConditioner : public Conditioner {
+    bool supports_prompt_formatting() const override { return true; }
+
     std::shared_ptr<Tokenizer> qwen_tokenizer;
     T5UniGramTokenizer t5_tokenizer;
     std::shared_ptr<LLM::LLMRunner> llm;
@@ -1740,8 +1723,8 @@ struct AnimaConditioner : public Conditioner {
         llm->runner_end();
     }
 
-    std::tuple<std::vector<int>, std::vector<float>, std::vector<int>, std::vector<float>> tokenize(std::string text) {
-        auto parsed_attention = parse_prompt_attention(text);
+    std::tuple<std::vector<int>, std::vector<float>, std::vector<int>, std::vector<float>> tokenize(std::string text, bool raw = false, const std::optional<std::string>& system = std::nullopt) {
+        auto parsed_attention = raw ? std::vector<std::pair<std::string, float>>{{text, 1.f}} : parse_prompt_attention(text);
 
         {
             std::stringstream ss;
@@ -1758,6 +1741,11 @@ struct AnimaConditioner : public Conditioner {
         std::vector<int> t5_tokens;
         std::vector<float> t5_weights;
 
+        if (!raw && system && !system->empty()) {
+            if (!qwen_tokenizer->encode(sd::prompt_templates::with_system("", system), qwen_tokens))
+                return {};
+            qwen_weights.assign(qwen_tokens.size(), 1.f);
+        }
         for (const auto& item : parsed_attention) {
             const std::string& curr_text = item.first;
             std::vector<int> curr_tokens;
@@ -1823,9 +1811,11 @@ struct AnimaConditioner : public Conditioner {
 };
 
 struct MingImageEmbedder : public Conditioner {
+    bool supports_prompt_formatting() const override { return true; }
+
     std::shared_ptr<Tokenizer> tokenizer;
     std::shared_ptr<MingImageTE::MingImageTextRunner> text_model;
-    const std::string prefix = "text_encoders.llm";
+    const std::string prefix = "text_encoders";
 
     MingImageEmbedder(ggml_backend_t backend, const String2TensorStorage& tensors, std::shared_ptr<RunnerWeightManager> weight_manager, const TokenizerConfig& tokenizers) {
         if (!tokenizers.has(TokenizerConfig::MAIN)) {
@@ -1858,12 +1848,9 @@ struct MingImageEmbedder : public Conditioner {
             LOG_ERROR("Ming-Image currently supports text-to-image only");
             return {};
         }
-        std::string prompt =
-            "<role>SYSTEM</role>你是一个友好的AI助手。\n\ndetailed thinking off<|role_end|>"
-            "<role>HUMAN</role>" +
-            input.text + "<|role_end|><role>ASSISTANT</role>";
+        std::string prompt = sd::prompt_templates::ming_image(input.text, input.system_prompt, input.raw);
         std::vector<int> tokens;
-        if (!tokenizer->encode(prompt, tokens, nullptr)) {
+        if (!tokenizer->encode(prompt, tokens, nullptr) || tokens.empty()) {
             return {};
         }
         if (tokens.size() + 258 > 32768) {
@@ -1956,6 +1943,9 @@ struct LTXAVTextProjectionRunner : public GGMLRunner {
 // input, and the backbone's final hidden states are projected to the denoiser's caption dim.
 // Ref: LLaDAImagePipeline._encode_text.
 struct LLaDAImageEmbedder : public Conditioner {
+    bool supports_prompt_formatting() const override { return true; }
+    size_t max_reference_images() const override { return sigvq ? 1 : 0; }
+
     std::shared_ptr<Tokenizer> tokenizer;
     std::shared_ptr<LLM::LLMRunner> llm;
     std::shared_ptr<LLaDAImageTE::QueryFormerRunner> query_former;
@@ -1970,9 +1960,9 @@ struct LLaDAImageEmbedder : public Conditioner {
     LLaDAImageEmbedder(ggml_backend_t backend,
                        const String2TensorStorage& tensor_storage_map      = {},
                        const std::string& llm_prefix                       = "text_encoders.llm",
-                       const std::string& query_former_prefix              = "queryformer",
-                       const std::string& text_projection_prefix           = "text_projection",
-                       const std::string& sigvq_prefix                     = "sigvq",
+                       const std::string& query_former_prefix              = "text_encoders.connector.queryformer",
+                       const std::string& text_projection_prefix           = "text_encoders.connector.text_projection",
+                       const std::string& sigvq_prefix                     = "text_encoders.connector.sigvq",
                        std::shared_ptr<RunnerWeightManager> weight_manager = nullptr,
                        const TokenizerConfig& tokenizers                   = {})
         : llm_prefix(llm_prefix),
@@ -1980,7 +1970,7 @@ struct LLaDAImageEmbedder : public Conditioner {
           text_projection_prefix(text_projection_prefix),
           sigvq_prefix(sigvq_prefix) {
         if (!tokenizers.has(TokenizerConfig::MAIN)) {
-            throw std::runtime_error("LLaDA-Image requires an external LLaDA2 tokenizer.json; pass --tokenizer FILE or set sd_ctx_params_t::tokenizer");
+            throw std::runtime_error("LLaDA-Image requires an external LLaDA2 tokenizer.json; pass --tokenizer FILE or set the tokenizer context option");
         }
         llm = std::make_shared<LLM::LLMRunner>(LLM::LLMArch::LLADA2_MOE,
                                                backend,
@@ -2085,19 +2075,10 @@ struct LLaDAImageEmbedder : public Conditioner {
             return {};
         }
 
-        std::string text = conditioner_params.text;
-        while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front()))) {
-            text.erase(text.begin());
-        }
-        while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back()))) {
-            text.pop_back();
-        }
-        std::string prompt = text.empty()
-                                 ? "<role>HUMAN</role> Generate an image.\n<role>ASSISTANT</role>\n<IMAGE1>"
-                                 : "<role>HUMAN</role> Generate an image: " + text + "\n<role>ASSISTANT</role>\n<IMAGE1>";
+        std::string prompt = sd::prompt_templates::llada_image(conditioner_params.text, conditioner_params.system_prompt, conditioner_params.raw);
 
         std::vector<int> tokens;
-        if (!tokenizer->encode(prompt, tokens, nullptr)) {
+        if (!tokenizer->encode(prompt, tokens, nullptr) || tokens.empty()) {
             return {};
         }
         int64_t n_text = static_cast<int64_t>(tokens.size());
@@ -2158,6 +2139,8 @@ struct LLaDAImageEmbedder : public Conditioner {
 };
 
 struct LTXAVEmbedder : public Conditioner {
+    bool supports_prompt_formatting() const override { return true; }
+
     static constexpr int64_t kHiddenSize = 3840;
     static constexpr int64_t kNumStates  = 49;
     static constexpr int64_t kMinLength  = 1024;
@@ -2165,6 +2148,7 @@ struct LTXAVEmbedder : public Conditioner {
     std::shared_ptr<Tokenizer> tokenizer;
     std::shared_ptr<LLM::LLMRunner> llm;
     std::shared_ptr<LTXAVTextProjectionRunner> projector;
+    std::shared_ptr<LTXV::LTXConditioningRunner> connectors;
     std::string projector_prefix;
     bool dual_projection = false;
 
@@ -2188,7 +2172,7 @@ struct LTXAVEmbedder : public Conditioner {
     LTXAVEmbedder(ggml_backend_t backend,
                   const String2TensorStorage& tensor_storage_map      = {},
                   const std::string& llm_prefix                       = "text_encoders.llm",
-                  const std::string& projector_prefix                 = "text_embedding_projection",
+                  const std::string& projector_prefix                 = "text_encoders.connector.text_embedding_projection",
                   std::shared_ptr<RunnerWeightManager> weight_manager = nullptr,
                   const TokenizerConfig& tokenizers                   = {})
         : projector_prefix(projector_prefix) {
@@ -2209,15 +2193,19 @@ struct LTXAVEmbedder : public Conditioner {
                                                                       tensor_storage_map,
                                                                       projector_prefix,
                                                                       weight_manager);
+        connectors      = std::make_shared<LTXV::LTXConditioningRunner>(backend, tensor_storage_map, weight_manager, projector_prefix);
     }
 
     void get_param_tensors(std::map<std::string, ggml_tensor*>& tensors) override {
         llm->get_param_tensors(tensors, "text_encoders.llm");
         projector->get_param_tensors(tensors, projector_prefix);
+        connectors->model.get_param_tensors(tensors, LTXV::LTXConditioningRunner::prefix);
     }
 
     void get_param_tensor_ops(std::map<ggml_tensor*, enum ggml_op>& tensor_ops) override {
         llm->get_param_tensor_ops(tensor_ops);
+        projector->model.get_param_tensor_ops(tensor_ops);
+        connectors->model.get_param_tensor_ops(tensor_ops);
     }
 
     void for_each_runner(const std::function<void(GGMLRunner&)>& visit) override {
@@ -2229,37 +2217,47 @@ struct LTXAVEmbedder : public Conditioner {
     void set_scale_overrides(float linear_scale, float attn_scale) override {
         llm->set_scale_overrides(linear_scale, attn_scale);
         projector->set_scale_overrides(linear_scale, attn_scale);
+        connectors->set_scale_overrides(linear_scale, attn_scale);
     }
 
     void set_max_graph_vram_bytes(size_t max_vram_bytes) override {
         llm->set_max_graph_vram_bytes(max_vram_bytes);
         projector->set_max_graph_vram_bytes(max_vram_bytes);
+        connectors->set_max_graph_vram_bytes(max_vram_bytes);
     }
 
     void set_runtime_backends(const std::vector<ggml_backend_t>& backends) override {
         llm->set_runtime_backends(backends);
+        projector->set_runtime_backends(backends);
+        connectors->set_runtime_backends(backends);
     }
 
     void set_graph_cut_layer_split_enabled(bool enabled) override {
         llm->set_graph_cut_layer_split_enabled(enabled);
+        projector->set_graph_cut_layer_split_enabled(enabled);
+        connectors->set_graph_cut_layer_split_enabled(enabled);
     }
 
     void set_graph_cut_layer_split_backend_vram_limits(const std::vector<size_t>& limits) override {
         llm->set_graph_cut_layer_split_backend_vram_limits(limits);
+        projector->set_graph_cut_layer_split_backend_vram_limits(limits);
+        connectors->set_graph_cut_layer_split_backend_vram_limits(limits);
     }
 
     void get_layer_split_param_tensors(std::map<std::string, ggml_tensor*>& tensors) override {
-        llm->get_param_tensors(tensors, "text_encoders.llm");
+        get_param_tensors(tensors);
     }
 
     void set_weight_adapter(const std::shared_ptr<WeightAdapter>& adapter) override {
         llm->set_weight_adapter(adapter);
         projector->set_weight_adapter(adapter);
+        connectors->set_weight_adapter(adapter);
     }
 
     void runner_end() override {
         llm->runner_end();
         projector->runner_end();
+        connectors->runner_end();
     }
 
     std::tuple<std::vector<int>, std::vector<float>, std::vector<float>> tokenize(std::string text,
@@ -2313,13 +2311,14 @@ struct LTXAVEmbedder : public Conditioner {
         if (!mask.empty()) {
             const float mask_min = std::numeric_limits<float>::lowest() / 4.0f;
             attention_mask       = sd::Tensor<float>({static_cast<int64_t>(mask.size()), static_cast<int64_t>(mask.size())});
+            // Fully masked padding queries become all -inf after Flash Attention's F16 cast.
             for (size_t i1 = 0; i1 < mask.size(); ++i1) {
                 for (size_t i0 = 0; i0 < mask.size(); ++i0) {
                     float value = 0.0f;
-                    if (mask[i0] == 0.0f) {
+                    if (mask[i1] != 0.0f && mask[i0] == 0.0f) {
                         value += mask_min;
                     }
-                    if (i0 > i1) {
+                    if (mask[i1] != 0.0f && i0 > i1) {
                         value += mask_min;
                     }
                     attention_mask[static_cast<int64_t>(i0 + mask.size() * i1)] = value;
@@ -2404,6 +2403,8 @@ struct LTXAVEmbedder : public Conditioner {
         prompt += conditioner_params.text;
         prompt_attn_range.second = static_cast<int>(prompt.size());
 
+        if (conditioner_params.raw)
+            prompt_attn_range = {0, 0};
         auto hidden_states = encode_prompt(n_threads, prompt, prompt_attn_range);
         if (hidden_states.empty()) {
             return {};
@@ -2414,7 +2415,8 @@ struct LTXAVEmbedder : public Conditioner {
             return {};
 
         SDCondition result;
-        result.c_crossattn = std::move(hidden_states);
+        result.c_crossattn = std::move(prepared.first);
+        result.extra_c_crossattns.push_back(std::move(prepared.second));
         return result;
     }
 };

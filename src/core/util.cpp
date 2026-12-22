@@ -20,6 +20,7 @@
 #include <utility>
 #include <vector>
 #include "core/ggml_tensor_utils.h"
+#include "core/option_types.h"
 #include "runtime/preprocessing.hpp"
 
 #if defined(__APPLE__) && defined(__MACH__)
@@ -704,7 +705,7 @@ sd::Image tensor_to_sd_image(const sd::Tensor<float>& tensor, int frame_index) {
     };
 }
 
-sd::Tensor<float> sd_image_to_tensor(sd_image_t image,
+sd::Tensor<float> sd_image_to_tensor(sd::Image image,
                                      int target_width,
                                      int target_height,
                                      bool scale) {

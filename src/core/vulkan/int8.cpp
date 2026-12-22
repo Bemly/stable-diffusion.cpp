@@ -8,6 +8,7 @@
 #include "core/ggml_extensions.h"
 #include "decode_w4a8.h"
 #include "ggml-ext-vulkan.h"
+#include "i8_lora_merge.h"
 #include "modulate_convrot.h"
 #include "mul_mat_i8_residual_cm1_amd.h"
 #include "mul_mat_i8_residual_cm2.h"

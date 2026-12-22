@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-#include "stable-diffusion.h"
+#include "resource_owners.hpp"
 
 enum class EncodedImageFormat {
     JPEG,
@@ -25,7 +25,7 @@ inline sd_dgl_input_t media_path_input(const char* path) {
 }
 std::vector<std::string> media_output_formats(const char* kind);
 
-// parameters is the core sdcpp.generation/v1 JSON; empty disables both metadata formats.
+// parameters is the executed DGL source; empty disables generation metadata.
 std::vector<uint8_t> encode_image_to_vector(EncodedImageFormat format,
                                             const uint8_t* image,
                                             int width,
@@ -52,7 +52,7 @@ uint8_t* load_image_from_file(const char* image_path,
                               int expected_height  = 0,
                               int expected_channel = 3);
 
-bool load_sd_image_from_file(sd_image_t* image,
+bool load_sd_image_from_file(SDImage* image,
                              const char* image_path,
                              int expected_width   = 0,
                              int expected_height  = 0,
@@ -68,7 +68,7 @@ uint8_t* load_image_from_memory(const char* image_bytes,
                                 int expected_channel = 3);
 
 int create_video_from_sd_images(const char* filename,
-                                sd_image_t* images,
+                                SDImage* images,
                                 int num_images,
                                 int fps,
                                 int quality                      = 90,
@@ -76,7 +76,7 @@ int create_video_from_sd_images(const char* filename,
                                 const std::string& parameters    = "",
                                 const sd_tensor_t* packed_frames = nullptr);
 std::vector<uint8_t> create_video_from_sd_images_to_vector(const std::string& output_format,
-                                                           sd_image_t* images,
+                                                           SDImage* images,
                                                            int num_images,
                                                            int fps,
                                                            int quality                      = 90,

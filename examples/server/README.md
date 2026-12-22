@@ -1,73 +1,88 @@
-# Model selection
+# stable-diffusion.cpp Server
 
-Start without model arguments to select models in the web UI:
+`sd-server` provides a Web UI for image and video generation, model management,
+and HTTP APIs. Download or build the server before starting; see the
+[build guide](../../docs/build.md) and [frontend build instructions](#build-with-frontend).
 
-```sh
-sd-server --model-dir ./models
-```
+- [Web UI](#web-ui): start the server, select a model, and generate.
+- [Model management](#model-management): model directories, recipes, and startup models.
+- [Server configuration](#server-configuration): launcher settings, network, logging, and help.
+- [API](#api): native and compatibility endpoints.
+- [Frontend development](#frontend-development): build or customize the Web UI.
 
-From a source checkout, you can also use `sh ./start-server.sh` on Linux/macOS
-or `.\start-server.bat` on Windows. The launchers look for the server relative
-to the script: beside the script, then in `bin/Release/`, `bin/`,
-`build/bin/Release/`, and `build/bin/`, in that order.
-For a different build directory, set `SD_SERVER_PATH` to the executable path:
+Inference settings follow this priority: request fields, explicit server startup
+options, model recipe presets, then [library defaults](../../docs/guides/c_api.md#keys).
+Omitted request fields retain the configured override. In native JSON requests,
+`null` clears an optional inference field so the library selects its value;
+`0`, `false`, empty strings and empty numeric arrays are explicit values.
+Capability `defaults` and `defaults_by_mode` contain configured overrides, with
+`null` for optional settings left to the library. Effective settings are returned
+in generation metadata. Output formats, queue limits and listen addresses keep
+server-local defaults.
 
-```sh
-SD_SERVER_PATH="./build_vulkan/bin/sd-server" sh ./start-server.sh --listen-port 8080
-```
+## Web UI
+
+### Start the server
+
+From the repository root, start the launcher. It finds the server executable
+and uses the repository's `models/` directory:
+
+**Windows (PowerShell)**
 
 ```powershell
-$env:SD_SERVER_PATH = ".\build_vulkan\bin\Release\sd-server.exe"
-.\start-server.bat --listen-port 8080
+.\start-server.bat
 ```
 
-Binary release archives include both launchers. Keep the launchers under version
-control and put personal settings in a separate file beside them:
+You can also double-click `start-server.bat` in File Explorer to start the
+server. Keep the console window open while using the Web UI.
+
+**Linux/macOS**
+
+```sh
+sh ./start-server.sh
+```
 
 To start the executable directly, run from the repository root:
 
-These local files are ignored by Git and excluded from release archives. They
-are loaded automatically after the launcher's defaults. They can override
-`SD_SERVER_PATH`, `MODEL_DIR`, and `COMMANDLINE_ARGS`; there is no need to edit
-the tracked launchers. For example:
+**Windows (PowerShell)**
 
 ```powershell
 .\build\bin\Release\sd-server.exe --model-dir models
 ```
 
+**Linux/macOS**
+
 ```sh
 ./build/bin/sd-server --model-dir models
 ```
 
-Each launcher prints the resolved command before execution and forwards the
-server's exit code.
+The Windows path above is for a Visual Studio Release build. Adjust the path
+for another build configuration or an extracted release archive. Open
+<http://127.0.0.1:1234/> after the server starts, and keep the server running
+while using the browser.
 
-`SD_SERVER_PATH` inherits the environment value by default; leave it empty for
-automatic discovery, or set it in the local file to select another executable.
-Settings are applied in this order: launcher defaults, local configuration,
-then invocation arguments. Repeated `--model-dir` arguments add roots, so they
-do not replace the `MODEL_DIR` root. Local configuration files are shell scripts
-and use the corresponding shell's syntax.
+### Select a model
 
-The launchers preserve the current working directory, so the default
-`MODEL_DIR="./models"` is relative to where you start the launcher. Arguments
-passed when invoking the launcher follow these defaults. Repeated `--model-dir`
-arguments add search roots rather than replacing `MODEL_DIR`; set `MODEL_DIR` in
-the local configuration to change the first root. Other single-value options can override the defaults.
-In the shell script, `COMMANDLINE_ARGS` is a
-whitespace-separated list; pass values containing spaces as quoted arguments
-when invoking the script. `MODEL_DIR` itself supports spaces in both scripts.
-A leading `--version` bypasses the configured defaults. An explicit
-`SD_SERVER_PATH` is used without falling back to another build if it is invalid.
+1. Download the weights and required components listed in the matching
+   [model guide](../../docs/models/README.md). Put them in the category folders
+   under `models/`, such as `checkpoints/`, `diffusion_models/`, `text_encoders/`,
+   `tokenizers/`, and `vae/`. See [Model directories](#model-directories) below.
+2. Click **Model** below the prompt to open model selection.
+3. Choose the matching **Recipe**. Keep **Apply recipe defaults** enabled to
+   start with that recipe's generation settings.
+4. Select each component in its named field: for example, **Diffusion model**,
+   the model-specific text encoder field, and **VAE**. Required fields have an
+   asterisk. A VAE/TAE requirement needs one compatible decoder. Match all files
+   to the chosen checkpoint and variant, as described in its model guide.
+5. If a file is missing from a dropdown, check its category folder and click
+   **Refresh files & recipes**. Selectors support searching by name or path.
 
-Choose a recipe, select the required component files, and click **Load models**.
 Recipe and component selectors support searching by name or relative file ID.
 Use the arrow keys and Enter to select, or Escape to cancel a search. With
 **Apply recipe defaults** enabled, selecting a recipe immediately applies its
 declared generation defaults while preserving prompts, input images and fields
 not specified by the recipe. Disable it to keep your current parameters when
 switching recipes. This preference defaults to enabled and is saved locally.
-Model loading and server-info refreshes do not reapply defaults or reset the form.
 Recipes declaring `video_frames` also switch the form to Video Generation;
 other recipes switch to Image Generation. Select the required components to
 enable **Generate**. The job loads any needed components and reports the
@@ -352,84 +367,19 @@ by this token.
 
 ### Model directories
 
-Recipes use `features` to enable specialized controls and `disabled_features`
-to turn off shared defaults. Disabled features take precedence. The UI hides
-unsupported fields, empty sections and irrelevant sampler/cache options, and
-omits hidden values from generation requests. See the
-[feature declarations](api.md#recipe-feature-declarations) for the defaults
-and complete list of supported names.
-
-Built-in additions and changes must follow the [recipe policy](recipes/README.md).
-Split recipes by task weights or added capabilities, not by style or acceleration
-LoRAs. Quantizations, file formats and compatible layer-count variants share a
-recipe. Native encoders, projectors and connectors stay in the model's recipe.
-Community editing recipes require selecting the matching LoRA separately; a
-recipe does not enable it automatically.
-
-See [generation defaults and sources](recipes/defaults.md) for the selected
-publisher recommendations and reference-code defaults, with step defaults capped
-at 20. Recipes link to the
-original publisher's Hugging Face repository where one is available. DiT
-recipes default to Euler, except for models requiring a specialized sampler.
-
-Compatible recipes offer a TAE slot alongside VAE. When the checkpoint does not
-bundle a VAE, select at least one of VAE or TAE. The Models panel shows a reminder
-below the model selectors until this requirement is met. A selected TAE is used for
-encoding and decoding, including when a full VAE is also selected; use complete,
-model-compatible TAE weights rather than decoder-only preview weights. Qwen
-Image 2.1 uses the same recipe for its full VAE and TAEQI2.1 alternatives.
-
-The following variants have dedicated recipes:
-
-| Model | Recipe IDs / notes |
-| --- | --- |
-| Z-Image L2P | `z-image-l2p`; no VAE |
-| LLaDA-Image | `llada-image` (base) and `llada-image-turbo`; use matching encoders and connectors |
-| PixArt Alpha | `pixart-alpha-512`, `pixart-alpha-1024`; Alpha VAE scale and positional settings |
-| PiD / PiD 1.5 | `pid` / `pid-15` for Flux or Z-Image VAE; append `-sd3`, `-flux2`, or `-qwen-image` for other latent formats |
-| SDXL adapters | `sdxl-ip-adapter` supports classic and Plus ViT-H adapters; `sdxl-controlnet` requires compatible SDXL weights |
-| FLUX.1 Fill / Depth | `flux1-fill` uses Init Image and Mask Image; `flux1-depth` uses a precomputed depth map in Control Image |
-| SD2 / SDXL inpainting | `sd2-inpainting`, `sdxl-inpainting` |
-| SD-Turbo | `sd-turbo`; single-file SD2.1-derived checkpoint |
-| Community editing LoRAs | `anima-edit`, `krea2-raw-edit`, `krea2-turbo-edit`; apply a matching LoRA after loading |
-| HunyuanVideo 1.5 | `hunyuan-video-15-t2v`, `hunyuan-video-15-i2v`; choose the task's checkpoint |
-| Wan 2.1 / compatible single Wan 2.2 experts | `wan21-t2v`, `wan21-i2v`; the I2V recipe also accepts compatible SkyReels V2 weights |
-| Qwen Image 2.1 Turbo | `qwen-image-21-turbo`; standalone Turbo weights with the fixed 8-step schedule, Euler and CFG 1 |
-| MOSS Image | `moss-image-base`, `moss-image-sft`; choose the corresponding checkpoint |
-
-PiD always requires a reference image and uses the first one. Its recipes expose
-reference inputs rather than ordinary image-to-image inputs. IP-Adapter recipes
-expose a separate IP-Adapter image and strength. FLUX Canny/Depth consume Control
-Image directly without a separate ControlNet; the UI does not calculate edge
-or depth maps. Their strength is controlled by guidance, not ControlNet strength.
-Krea2 edit recipes use the default `krea2_ostris_edit` reference preset, so the
-editing LoRA must match that convention. Ordinary Anima and Krea2 recipes do not
-expose reference-image editing inputs.
-
-Fill/Depth guidance defaults follow the [Diffusers FLUX documentation](https://huggingface.co/docs/diffusers/api/pipelines/flux).
-SD-Turbo uses the [model card's one-step configuration](https://huggingface.co/stabilityai/sd-turbo),
-with CFG disabled using scale 1 in sd.cpp.
-
-SVD is not included: legacy model recognition and UNet branches remain, but the
-current runner/conditioning setup does not provide a dedicated SVD image-conditioning
-path. Adding a recipe alone would not establish a working SVD pipeline.
-
-Reference images, masks, audio, first/last video frames, and generation options
-such as upscaling remain generation inputs. Hardware and memory options remain
-startup arguments. Tiny SD/Tiny SD2 and Diffusers LCM directories must first be
-converted into single-file checkpoints for the file catalog. LCM checkpoints
-and LoRAs use the matching SD family recipe; select LCM sampling and adjust
-steps/CFG for the chosen weights.
-Metadata inspection, conversion, standalone upscaling and ADetailer are CLI
-workflows rather than model-loading recipes. ESRGAN and LTX latent upscalers
-are selected through generation upscaling settings with `--hires-upscalers-dir`;
-textual inversion uses the startup `--embd-dir` option.
-
 Repeat `--model-dir` to share multiple model directories, including an existing
-SD WebUI model directory:
+SD WebUI model directory. Run these examples from the build directory:
+
+**Windows (PowerShell)**
+
+```powershell
+.\bin\Release\sd-server.exe --model-dir ..\models --model-dir D:\stable-diffusion-webui\models
+```
+
+**Linux/macOS**
 
 ```sh
-sd-server --model-dir ./models --model-dir /data/stable-diffusion-webui/models
+./bin/sd-server --model-dir ../models --model-dir /data/stable-diffusion-webui/models
 ```
 
 With no `--model-dir`, the server uses `./models`. Explicit roots replace that
@@ -456,6 +406,7 @@ models/
   checkpoints/
   diffusion_models/
   text_encoders/
+  tokenizers/
   vae/
   clip_vision/
   loras/
@@ -482,23 +433,89 @@ model root. Use `--lora-model-dir` to replace automatic discovery with one
 explicit LoRA directory. Duplicate names remain separate selectable entries. The LoRA selectors support
 searching by name or path with the same keyboard controls as model selectors.
 
-The server keeps one model context loaded. Loading or unloading is rejected
-while generation requests or queued jobs are pending. A switch validates the
-selection before unloading the old context, then loads the replacement.
-If loading fails, the service stays online with no active model and reports
-the error. Backend and memory options supplied at startup apply to subsequent
-loads. Recipe defaults apply to new loads; explicitly supplied generation
-request parameters take precedence.
+### Recipes
 
-See [the API reference](api.md#model-management) for recipe fields, supported
-slots, management endpoints, and compatibility behavior.
+A recipe describes a model's components, supported capabilities, and generation
+defaults. See the [model guides](../../docs/models/README.md) for compatible
+recipes and weights. Text encoder labels in the selectors identify the expected
+encoder family and size.
 
-# Example
+#### Built-in and user recipes
 
-The following example starts `sd-server` with a standalone diffusion model, VAE, and LLM text encoder:
+Built-in recipes are embedded in the binary from [recipes/](recipes/), with one JSON file per recipe. Adding or
+editing a built-in requires rebuilding the server. User recipes are read from
+`<model-dir>/recipes/*.json`. A valid user recipe with the same ID replaces
+the entire built-in recipe. Across roots, the first valid user recipe wins;
+overrides are logged. Duplicate user IDs within one root are rejected; invalid
+recipes are reported without removing a valid recipe from another root or the
+built-in version. Slots need only `id` and
+`required`; the server supplies labels and search directories. Use `label`
+only when a recipe needs a more specific display name.
 
+Built-in additions and changes must follow the [recipe policy](recipes/README.md).
+Split recipes by task weights or added capabilities, not by style or acceleration
+LoRAs. Quantizations, file formats and compatible layer-count variants share a
+recipe. Native encoders, projectors and connectors stay in the model's recipe.
+Community editing recipes require selecting the matching LoRA separately; a
+recipe does not enable it automatically.
+
+#### Generation defaults and controls
+
+See [generation defaults and sources](recipes/defaults.md) for the selected
+publisher recommendations and reference-code defaults, with step defaults capped
+at 20. Recipes link to the
+original publisher's Hugging Face repository where one is available. DiT
+recipes default to Euler, except for models requiring a specialized sampler.
+
+Recipes use `features` to enable specialized controls and `disabled_features`
+to turn off shared defaults. Disabled features take precedence. The UI hides
+unsupported fields, empty sections and irrelevant sampler/cache options, and
+omits hidden values from generation requests. See the
+[feature declarations](api.md#recipe-feature-declarations) for the defaults
+and complete list of supported names.
+
+#### VAE and TAE
+
+Compatible recipes offer a TAE slot alongside VAE. When the checkpoint does not
+bundle a VAE, select at least one of VAE or TAE. The Models panel shows a reminder
+below the model selectors until this requirement is met. A selected TAE is used for
+encoding and decoding, including when a full VAE is also selected; use complete,
+model-compatible TAE weights rather than decoder-only preview weights. Qwen
+Image 2.1 uses the same recipe for its full VAE and TAEQI2.1 alternatives.
+
+### Models loaded at startup
+
+You can pass the same model-loading arguments used by `sd-cli` to `sd-server`.
+Explicit model paths can be outside `--model-dir`. A startup model directory
+includes the dependencies inside that directory. A startup shard index also
+permits the shards it names within the index directory. Native generation accepts
+LoRAs from `--lora-model-dir` and upscalers from `--hires-upscalers-dir`.
+For example, run this Z-Image Turbo configuration from the build directory:
+
+**Windows (PowerShell)**
+
+```powershell
+.\bin\Release\sd-server.exe `
+  --model-dir ..\models `
+  --diffusion-model ..\models\diffusion_models\z_image_turbo_bf16.safetensors `
+  --vae ..\models\vae\ae.sft `
+  --llm ..\models\text_encoders\qwen_3_4b.safetensors `
+  --offload-to-cpu `
+  -v `
+  --cfg-scale 1.0
 ```
-.\bin\Release\sd-server.exe --diffusion-model  ..\models\diffusion_models\z_image_turbo_bf16.safetensors --vae ..\models\vae\ae.sft  --llm ..\models\text_encoders\qwen_3_4b.safetensors --offload-to-cpu -v --cfg-scale 1.0
+
+**Linux/macOS**
+
+```sh
+./bin/sd-server \
+  --model-dir ../models \
+  --diffusion-model ../models/diffusion_models/z_image_turbo_bf16.safetensors \
+  --vae ../models/vae/ae.sft \
+  --llm ../models/text_encoders/qwen_3_4b.safetensors \
+  --offload-to-cpu \
+  -v \
+  --cfg-scale 1.0
 ```
 
 `--diffusion-model`, `--vae`, and `--llm` select the model components.
@@ -520,31 +537,34 @@ The UI offers **Current server model** with
 generation defaults and controls for the active configuration. Generating with
 a catalog recipe makes that selection the current model.
 
-* `--diffusion-model` selects the standalone diffusion model
-* `--vae` selects the VAE decoder
-* `--llm` selects the text encoder / language model used by this pipeline
-* `--offload-to-cpu` reduces VRAM pressure by keeping weights in RAM when possible
-* `-v` enables verbose logging (equivalent to `--log-level verbose`)
-* `--cfg-scale 1.0` sets the default CFG scale for generation
+#### Identity inputs
 
-Logging defaults to `info`. Use `--log-level <level>` to select `debug`, `verbose`,
-`info`, `warn`, or `error` (from most to least detailed). Each level includes
-messages at that level and all less detailed levels. `-v` and `--verbose` are
-equivalent to `--log-level verbose`. If repeated, the last logging option wins.
+PhotoMaker and PuLID use the **DGL editor**. Prepare the inputs using the
+[PhotoMaker](../../docs/models/photo_maker.md) or [PuLID](../../docs/models/pulid.md)
+guide, then set model and identity-input paths in the corresponding script.
+The former identity-input startup arguments have been removed. Scripts read
+their own inputs under the server's file-access rules.
 
-After the server starts successfully:
+#### Sharded checkpoints
 
-* the web UI is available at `http://127.0.0.1:1234/`
-* the native async API is available under `/sdcpp/v1/...`
-* the compatibility APIs are available under `/v1/...` and `/sdapi/v1/...`
+For a checkpoint loaded from a complete repository directory, pass its model
+loading arguments when starting `sd-server`, as in the model's CLI example.
+Keep the index, tokenizer, and all shards together. The browser then uses
+**Current server model** for that repository. Select the repository
+using the startup option so the model loader can resolve all its shards.
 
-If you want to use a different host or port, pass:
+### Switching models
 
-```bash
---listen-ip <ip> --listen-port <port>
-```
+Choose a recipe and component files for the next generation. A queued job that
+specifies a recipe makes it the current model when it starts. Later requests
+without a recipe use the current model. The server shares one execution context
+with the DGL editor and reuses matching model components within its startup
+memory budgets. A load failure is reported on the job that requested the model.
 
-The native async job queue can be tuned with:
+See [the API reference](api.md#model-management) for recipe fields, supported
+slots, management endpoints, and compatibility behavior.
+
+### Limitations
 
 Tiny SD/Tiny SD2 and Diffusers LCM directories must first be
 converted into single-file checkpoints for the file catalog. LCM checkpoints
@@ -555,44 +575,55 @@ workflows rather than model-loading recipes. ESRGAN and LTX latent upscalers
 are selected through generation upscaling settings with `--hires-upscalers-dir`;
 textual inversion uses the startup `--embd-dir` option (see `../../docs/embeddings.md` for trigger words and `<embedding:...>` tags).
 
-`--max-pending-jobs` defaults to 64 and limits how many async jobs may be
-queued or generating. `--completed-ttl-seconds` defaults to 600 and controls
-how long completed jobs remain available through the async API.
+SVD is not available through the current server pipeline.
 
-# Frontend
+## Server configuration
 
-## Build with Frontend
+Reference images, masks, audio, first/last video frames, and generation options
+such as upscaling are supplied with generation requests. Hardware and memory
+options are startup arguments and apply to subsequent model loads.
 
-The server can optionally build the web frontend and embed it into the binary as `gen_index_html.h`.
+### Launcher settings
 
-### Requirements
+Both source checkouts and binary release archives include `start-server.bat`
+and `start-server.sh`. The launchers search for the server beside the script,
+then in `bin/Release/`, `bin/`, `build/bin/Release/`, and `build/bin/`, in that order.
+They print the resolved command and forward the server's exit code.
 
-Install the following tools:
+#### Custom executable
 
-* **Node.js** ≥ 20
-  https://nodejs.org/
+For a different build directory, set `SD_SERVER_PATH` to the executable path.
+Run from the repository root:
 
-* **pnpm** ≥ 10
-  Install via npm:
+**Windows (PowerShell)**
 
-```bash
-npm install -g pnpm
+```powershell
+$env:SD_SERVER_PATH = ".\build_vulkan\bin\Release\sd-server.exe"
+.\start-server.bat --listen-port 8080
 ```
 
-Verify installation:
+**Linux/macOS**
 
-```bash
-node -v
-pnpm -v
+```sh
+SD_SERVER_PATH="./build_vulkan/bin/sd-server" sh ./start-server.sh --listen-port 8080
 ```
 
-### Install frontend dependencies
+`SD_SERVER_PATH` inherits the environment value by default. Leave it empty for
+automatic discovery. An explicit invalid path does not fall back to another build.
 
-Go to the frontend directory and install dependencies:
+#### Local configuration
 
-```bash
-cd examples/server/frontend
-pnpm install
+Keep personal settings in a file beside the launchers: `start-server.local.bat`
+on Windows or `start-server.local.sh` on Linux/macOS. These files are ignored by
+Git and excluded from release archives. They are loaded automatically and can
+set `SD_SERVER_PATH`, `MODEL_DIR`, and `COMMANDLINE_ARGS`.
+
+**Windows (`start-server.local.bat`)**
+
+```bat
+@echo off
+set "MODEL_DIR=D:\stable-diffusion-webui\models"
+set "COMMANDLINE_ARGS=--listen-port 8080 --offload-to-cpu"
 ```
 
 **Linux/macOS (`start-server.local.sh`)**
@@ -694,64 +725,84 @@ equivalent to `--log-level verbose`. If repeated, the last logging option wins.
 
 ### Command-line help
 
-Enable the frontend build option when configuring CMake:
+Run from the build directory for the complete list of server and generation options:
 
-```bash
-cmake -B build -DSD_SERVER_BUILD_FRONTEND=ON
+**Windows (PowerShell)**
+
+```powershell
+.\bin\Release\sd-server.exe --help
+```
+
+**Linux/macOS**
+
+```sh
+./bin/sd-server --help
+```
+
+## API
+
+The server exposes these API families at the same host and port as the Web UI:
+
+| API | Path prefix |
+| --- | --- |
+| Native async API | `/sdcpp/v1/...` |
+| OpenAI-compatible API | `/v1/...` |
+| Stable Diffusion WebUI-compatible API | `/sdapi/v1/...` |
+
+See the [API reference](api.md) for endpoints, request fields, and examples.
+
+## Frontend development
+
+### Build with frontend
+
+The server can build the frontend and embed it in the binary. Install
+[Node.js](https://nodejs.org/) 20 or newer and pnpm 10 or newer:
+
+```sh
+npm install -g pnpm
+node -v
+pnpm -v
+```
+
+Run the following commands from the repository root. They work in PowerShell
+and POSIX shells. Initialize the frontend submodule if it is missing, then
+configure and build with CMake:
+
+```sh
+git submodule update --init examples/server/frontend
+cmake -S . -B build -DSD_SERVER_BUILD_FRONTEND=ON
 cmake --build build --config Release
 ```
 
-If `pnpm` is available, the build system will automatically run:
+Add the backend options from the [build guide](../../docs/build.md) when
+configuring CMake. The build installs frontend dependencies, runs `pnpm run build`
+and `pnpm run build:header`, and embeds `gen_index_html.h` in `sd-server`.
+If pnpm is unavailable, CMake can use an existing generated header; without
+either, the server builds without the embedded Web UI.
 
-```
-pnpm run build
-pnpm run build:header
-```
+### Using an external frontend
 
-and embed the generated frontend into the server binary.
+Use `--serve-html-path` to serve a custom `index.html` instead of the embedded
+frontend. For example, place it at the repository root and run from the build
+directory:
 
-## Frontend Repository
+**Windows (PowerShell)**
 
-The web frontend is maintained in a **separate repository**, https://github.com/leejet/sdcpp-webui.
-
-If you want to modify the UI or frontend logic, please submit pull requests to the **frontend repository**.
-
-This repository (`stable-diffusion.cpp`) only vendors the frontend periodically. Changes from the frontend repo are synchronized:
-
-* approximately **every 1–2 weeks**, or
-* when there are **major frontend updates**
-
-Because of this, frontend changes will **not appear here immediately** after being merged upstream.
-
-## Using an external frontend
-
-By default, the server uses the **embedded frontend** generated during the build (`gen_index_html.h`).
-
-You can also serve a custom frontend file instead of the embedded one by using:
-
-```bash
---serve-html-path <path-to-index.html>
+```powershell
+.\bin\Release\sd-server.exe --model-dir ..\models --serve-html-path ..\index.html
 ```
 
-For example:
+**Linux/macOS**
 
-```bash
-sd-server --serve-html-path ./index.html
+```sh
+./bin/sd-server --model-dir ../models --serve-html-path ../index.html
 ```
 
-In this case, the server will load and serve the specified `index.html` file instead of the embedded frontend. This is useful when:
+This lets you develop or test the frontend without rebuilding the server binary.
 
-* developing or testing frontend changes
-* using a custom UI
-* avoiding rebuilding the binary after frontend modifications
+### Frontend repository
 
-# Usage
-
-For detailed command-line arguments, run:
-
-```bash
-./bin/sd-server -h
-```
-
-For completely black or white images or videos, NaNs, and the `--linear-scale` /
-`--attn-scale` startup options, see [Troubleshooting](../../docs/troubleshooting.md).
+The Web UI is maintained in the separate
+[sdcpp-webui repository](https://github.com/leejet/sdcpp-webui), included here as
+a Git submodule. Submit UI and frontend logic changes to that repository.
+Changes appear here when the submodule is updated.

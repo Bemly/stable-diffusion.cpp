@@ -1,7 +1,6 @@
 #include "model_manager.h"
 
 #include <algorithm>
-#include <chrono>
 #include <cstdint>
 #include <set>
 #include <unordered_set>
@@ -112,27 +111,29 @@ bool ModelManager::prepare_lora_sources(Resource& resource, std::vector<LoraSpec
         sources.insert(spec.file_id);
         resolved.push_back(std::move(spec));
     }
-    for (auto id : lora_sources_) {
+    for (auto id : resource.lora_sources_) {
         if (sources.count(id) == 0)
             candidate.del_file(id);
     }
-    if (!set_loader(std::move(candidate)))
+    if (!set_loader(resource, std::move(candidate)))
         return false;
-    lora_sources_ = std::move(sources);
-    loras         = std::move(resolved);
+    resource.lora_sources_ = std::move(sources);
+    loras                  = std::move(resolved);
     return true;
 }
 
-bool ModelManager::set_loras(std::vector<LoraSpec> loras, SDVersion version) {
+bool ModelManager::set_loras(Resource& resource, std::vector<LoraSpec> loras, SDVersion version, std::set<std::string> targets) {
     if (std::any_of(loras.begin(), loras.end(), [](const LoraSpec& spec) { return spec.file_id == 0; }) &&
-        !prepare_lora_sources(loras))
+        !prepare_lora_sources(resource, loras))
         return false;
     for (auto& spec : loras) {
-        spec.file_revision = model_loader_.file_revision(spec.file_id);
+        spec.file_revision = resource.model_loader_.file_revision(spec.file_id);
         if (spec.file_revision == 0)
             return false;
     }
-    if (lora_version_ == version && lora_specs_equal(loras_, loras))
+    if (resource.lora_version_ == version && lora_specs_equal(resource.loras_, loras) &&
+        resource.lora_targets_ == targets) {
+        resource.loras_ = std::move(loras);
         return true;
     }
     if (residency_.executing() || std::any_of(store().tensor_states().begin(), store().tensor_states().end(), [&](const auto& state) {
@@ -150,7 +151,7 @@ bool ModelManager::set_loras(std::vector<LoraSpec> loras, SDVersion version) {
     return true;
 }
 
-std::set<std::string> ModelManager::tensor_names() const {
+std::set<std::string> ModelManager::tensor_names(const Resource& resource) const {
     std::set<std::string> names;
     for (const auto& state : store().tensor_states()) {
         if (state->resource == &resource && state->component != ModelComponent::LoRA &&
@@ -175,12 +176,12 @@ size_t estimate_tensors_size(const std::map<std::string, ggml_tensor*>& tensors)
     return size;
 }
 
-void ModelManager::set_split_buffer_type(ggml_backend_t compute_backend, ggml_backend_buffer_type_t split_buft, const std::vector<std::pair<ggml_backend_t, size_t>>& device_limits) {
+void ModelManager::set_split_buffer_type(Resource& resource, ggml_backend_t compute_backend, ggml_backend_buffer_type_t split_buft, const std::vector<std::pair<ggml_backend_t, size_t>>& device_limits) {
     if (compute_backend == nullptr) {
         return;
     }
     if (split_buft == nullptr) {
-        split_buffer_types_.erase(compute_backend);
+        resource.split_buffer_types_.erase(compute_backend);
         return;
     }
     resource.split_buffer_types_[compute_backend] = split_buft;
@@ -188,17 +189,7 @@ void ModelManager::set_split_buffer_type(ggml_backend_t compute_backend, ggml_ba
     residency_.set_split_devices(split_buft, device_limits);
 }
 
-bool ModelManager::register_param_tensors(ModelComponent component,
-                                          std::map<std::string, ggml_tensor*> tensors,
-                                          ResidencyMode residency_mode,
-                                          ggml_backend_t compute_backend,
-                                          ggml_backend_t params_backend,
-                                          size_t* registered_tensor_size,
-                                          bool allow_split_buffer,
-                                          bool params_follow_compute_backend,
-                                          const std::map<ggml_tensor*, enum ggml_op>* tensor_ops,
-                                          ModelLoader::FileId source_file,
-                                          SDVersion source_version) {
+bool ModelManager::register_param_tensors(Resource& resource, ModelComponent component, std::map<std::string, ggml_tensor*> tensors, ResidencyMode residency_mode, ggml_backend_t compute_backend, ggml_backend_t params_backend, size_t* registered_tensor_size, bool allow_split_buffer, bool params_follow_compute_backend, const std::map<ggml_tensor*, enum ggml_op>* tensor_ops, ModelLoader::FileId source_file, SDVersion source_version) {
     if (component == ModelComponent::Count) {
         LOG_ERROR("model manager tensor component is invalid");
         return false;
@@ -207,8 +198,8 @@ bool ModelManager::register_param_tensors(ModelComponent component,
         *registered_tensor_size += estimate_tensors_size(tensors);
     }
 
-    const auto scoped_sources = source_file != 0 ? source_loader(source_file).file_tensors(source_file, source_version) : String2TensorStorage{};
-    const auto& sources       = source_file != 0 ? scoped_sources : model_loader_.get_tensor_storage_map();
+    const auto scoped_sources = source_file != 0 ? source_loader(resource, source_file).file_tensors(source_file, source_version) : String2TensorStorage{};
+    const auto& sources       = source_file != 0 ? scoped_sources : resource.model_loader_.get_tensor_storage_map();
     std::unordered_set<ggml_tensor*> new_tensors;
     std::vector<std::unique_ptr<TensorState>> new_states;
     new_states.reserve(tensors.size());
@@ -270,7 +261,7 @@ bool ModelManager::register_param_tensors(ModelComponent component,
     return true;
 }
 
-bool ModelManager::unregister_param_tensors(ModelComponent component, size_t* registered_tensor_size) {
+bool ModelManager::unregister_param_tensors(Resource& resource, ModelComponent component, size_t* registered_tensor_size) {
     std::unordered_set<TensorState*> states;
     for (auto& state : store().tensor_states()) {
         if (state->resource == &resource && state->component == component)
@@ -280,6 +271,10 @@ bool ModelManager::unregister_param_tensors(ModelComponent component, size_t* re
 }
 
 bool ModelManager::unregister_param_tensors(const std::vector<ggml_tensor*>& tensors) {
+    return unregister_param_tensors(tensors, nullptr);
+}
+
+bool ModelManager::unregister_param_tensors(const std::vector<ggml_tensor*>& tensors, const Resource* resource) {
     std::unordered_set<TensorState*> states;
     for (auto tensor : tensors) {
         auto found = store().tensor_index().find(tensor);
@@ -289,6 +284,7 @@ bool ModelManager::unregister_param_tensors(const std::vector<ggml_tensor*>& ten
                 return false;
             }
             states.insert(found->second);
+        }
     }
     return residency_.unregister(states, nullptr);
 }
@@ -335,7 +331,7 @@ bool ModelManager::place_resource_params(Resource& resource, ggml_backend_t back
     return residency_.relocate(changed, backend, mode);
 }
 
-bool ModelManager::validate_registered_tensors() {
+bool ModelManager::validate_registered_tensors(const Resource& resource) {
     bool ok = true;
     std::vector<TensorState*> share;
     for (const auto& state : store().tensor_states()) {
@@ -356,6 +352,10 @@ bool ModelManager::validate_registered_tensors() {
 }
 
 bool ModelManager::validate_param_tensors(const std::vector<ggml_tensor*>& tensors) {
+    return validate_param_tensors(tensors, nullptr);
+}
+
+bool ModelManager::validate_param_tensors(const std::vector<ggml_tensor*>& tensors, const Resource* resource) {
     std::vector<TensorState*> states;
     if (!residency_.resolve(tensors, states)) {
         return false;

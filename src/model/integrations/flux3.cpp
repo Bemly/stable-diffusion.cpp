@@ -2,7 +2,6 @@
 #include "conditioning/llm_conditioner.h"
 #include "model_build_context.h"
 #include "model_definition.h"
-#include "pipeline/model_builders.h"
 
 static bool build_flux3(const sd::model_builders::Context& ctx, const TokenizerConfig& tokenizers, sd::model_builders::CoreRunners& result) {
     const auto* sd_ctx_params      = &ctx.params;
@@ -27,8 +26,8 @@ const std::vector<ModelDefinition>& flux3_definitions() {
             ModelDefinition definition;
             definition.version                        = VERSION_FLUX3;
             definition.geometry                       = {1, 128, 3};
-            definition.ref_image_preset               = "flux2";
             definition.name                           = "Flux.3 Image Klein";
+            definition.id                             = "flux3_klein";
             definition.traits.is_dit                  = true;
             definition.traits.vae_kind                = ModelVAEKind::FLUX2;
             definition.sampling                       = {FLUX3_FLOW_PRED, 6.93f};

@@ -2,7 +2,6 @@
 #include "conditioning/llm_conditioner.h"
 #include "model_build_context.h"
 #include "model_definition.h"
-#include "pipeline/model_builders.h"
 
 static bool build_z_image_l2p(const sd::model_builders::Context& ctx, const TokenizerConfig& tokenizers, sd::model_builders::CoreRunners& result) {
     const auto* sd_ctx_params      = &ctx.params;
@@ -34,6 +33,7 @@ const std::vector<ModelDefinition>& z_image_l2p_definitions() {
             definition.version                        = VERSION_Z_IMAGE_L2P;
             definition.geometry                       = {16, 3, 3};
             definition.name                           = "Z-Image L2P";
+            definition.id                             = "z_image_l2p";
             definition.traits.is_dit                  = true;
             definition.traits.fake_vae                = true;
             definition.sampling                       = {FLOW_PRED, 3.f};

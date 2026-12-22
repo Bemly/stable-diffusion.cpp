@@ -16,7 +16,7 @@ Image and video requests can include interleaved images in `prompt` or
 `prompt_images` object mapping each ID to a base64 image or image data URI.
 For `OpenAI API` and `sdapi`, pass `prompt_images` through `sd_cpp_extra_args`
 embedded inside `prompt`. IDs are resolved against that request's images.
-See [images in prompts](../../docs/prompt_images.md) for examples and supported
+See [images in prompts](../../docs/guides/prompt_images.md) for examples and supported
 LLM encoders.
 
 Global LoRA rule:
@@ -57,28 +57,14 @@ Current generation-related endpoints include:
 ### sdcpp API
 
 Native async API for `stable-diffusion.cpp`.
-For disk-backed text conditioning across server restarts, launch the server with
-`--conditioning-cache-dir <directory>`. Entries are scoped to the loaded model
-and encoder files, including the active LoRA files and weights; reference-image
-conditioning is kept in memory only. Seed and sampling-step changes do not
-invalidate text-conditioning entries.
 
 Current endpoints include:
 
 - `GET /sdcpp/v1/capabilities`
-- `GET /sdcpp/v1/conditioning-cache`
-- `DELETE /sdcpp/v1/conditioning-cache` (`?id=` optional; omit to clear all)
-- `POST /sdcpp/v1/conditioning-cache/purge` (`max_age_seconds` in query or JSON body)
 - `POST /sdcpp/v1/img_gen`
 - `GET /sdcpp/v1/jobs/{id}`
 - `POST /sdcpp/v1/jobs/{id}/cancel`
 - `POST /sdcpp/v1/vid_gen`
-- `POST /sdcpp/v1/upscale`
-
-While an async generation holds the model context, the cache GET returns the
-latest generation-thread snapshot with `"snapshot": true`, or HTTP 503 with
-`"code": "cache_snapshot_unavailable"` until a snapshot is available. Cache
-mutations still wait for the model context.
 
 ## Model management
 
@@ -103,33 +89,32 @@ Recipe defaults apply when a generation request omits the corresponding
 parameters. Image editing endpoints retain their existing input-image size
 inference when dimensions are omitted.
 
-Without a loaded model, generation endpoints return HTTP 503 with
-`{"error":"No model is loaded","code":"model_not_loaded"}`.
-While loading/unloading, endpoints that access the context return HTTP 503
-with `code: "model_loading"`. These errors retain the existing string-valued
-`error` field. Job polling/cancellation, catalog queries and model status remain
-available during loading. Model lists are empty when no model is loaded;
-`/v1/models` retains the `sd-cpp-local` ID when ready.
+Requests that use the current model return HTTP 503 with
+`{"error":"No current model is configured","code":"model_not_loaded"}` until
+the server has a model configuration. `/v1/models` lists `sd-cpp-local` when a
+model is configured. An accepted native job that omits `model` uses the current
+model and its defaults when the job starts.
 
 | Method | Endpoint | Response / behavior |
 | --- | --- | --- |
 | GET | `/sdcpp/v1/recipes` | `{recipes: [...], errors: [...]}` |
 | GET | `/sdcpp/v1/model-files` | `{files: [{id, name, category, root, relative_path, path}], errors: [...]}` |
 | POST | `/sdcpp/v1/models/refresh` | Rescan recipes and files; return `{errors: [...]}` |
-| GET | `/sdcpp/v1/models/status` | Current state, recipe, selection, error, loading time and optional revision |
-| POST | `/sdcpp/v1/models/load` | Load the submitted recipe and selection; return status after completion. A load is a no-op returning the current status with `already_loaded: true` only when the state is ready and the fully resolved selection, the complete recipe object, and the resolved component paths all match the active model; a catalog refresh with modified recipe metadata or a retargeted model path therefore reloads even with an unchanged recipe ID and selection |
-| POST | `/sdcpp/v1/models/unload` | Release the active context; return empty status |
+| GET | `/sdcpp/v1/models/status` | Current model configuration (`configured` or `empty`), recipe, components and revision |
 
-Load request:
+Example `POST /sdcpp/v1/img_gen` request with a model selection.
 
 ```json
 {
-  "recipe": "flux1-dev",
-  "models": {
-    "diffusion_model": "diffusion_models/flux1-dev.gguf",
-    "clip_l": "text_encoders/clip_l.safetensors",
-    "t5xxl": "text_encoders/t5xxl.safetensors",
-    "vae": "vae/ae.safetensors"
+  "prompt": "a photograph of a cat",
+  "model": {
+    "recipe": "flux1-dev",
+    "models": {
+      "diffusion_model": "diffusion_models/flux1-dev.gguf",
+      "clip_l": "text_encoders/clip_l.safetensors",
+      "t5xxl": "text_encoders/t5xxl.safetensors",
+      "vae": "vae/ae.safetensors"
+    }
   }
 }
 ```
@@ -139,7 +124,7 @@ retains the existing relative IDs, such as `checkpoints/nested/model.gguf`.
 Additional roots use `@<root-id>/<relative-path>` so identical paths in different
 roots remain selectable. Root qualifiers derive from the canonical root path;
 adding unrelated roots or refreshing the catalog does not change them. Moving
-a root changes its qualifier. Do not construct IDs or use display names in load
+a root changes its qualifier. Use the returned IDs to select files in generation
 requests.
 
 The display `name` omits the physical category directory (including aliases such
@@ -163,31 +148,17 @@ relative path, or the full absolute file path when needed to distinguish duplica
 Continue sending `path` in structured LoRA requests. `--lora-model-dir` overrides
 automatic discovery across all model roots.
 Absolute paths, unknown files, wrong categories and
-paths escaping the configured root are rejected. Optional slots can be omitted
-or set to an empty string. Load/unload returns HTTP 409 (`model_busy`) while
-requests or queued jobs are pending. Invalid configurations return HTTP 400
-(`invalid_model_config`) before unloading the current context. An initialization
-failure returns HTTP 422 (`model_load_failed`) and leaves no active context.
-The load HTTP request waits for completion; a separate client can poll status
-while it runs. Refreshing the catalog never modifies an already loaded context.
+paths escaping the configured root are rejected. An invalid selection returns
+HTTP 400 with `code: "invalid_model_config"`. A component that fails to load
+after submission reports its error in the job result. Catalog refreshes apply
+to later submissions.
 
-Status uses `state: empty | loading | ready | error`, `recipe` (ID or null),
-`models` (slot-to-file-ID mapping), and `error` (string or null). A monotonically
-increasing `revision` identifies runtime transitions within this server process.
-Command-line preloading keeps `origin: command_line` and `recipe: null` for
-compatibility, and adds `runtime_recipe`: a read-only `@command-line` recipe
-with all feature declarations enabled. It is only available while that context
-is loaded and cannot be submitted to `models/load`. The UI selects it by default
-and uses command-line generation defaults, not defaults from a catalog recipe.
-Capabilities also include this status as an additive `runtime` field.
-
-`load_elapsed_seconds` is the server-measured duration in seconds (a number or
-null). It updates while a model is loading and freezes on success or failure.
-Timing starts after selection validation and includes releasing the previous
-model. It resets for each load and is null before any load and during/after
-unloading. Command-line preloading reports its completed initialization time.
-Poll `/sdcpp/v1/models/status` to display elapsed time, including while loading;
-timer updates alone do not change `revision`.
+The initial command-line selection has `origin: command_line`. Once a catalog
+recipe is selected, status reports its ID and component files. The read-only
+`runtime_recipe` with ID `@current` represents whichever model is configured at
+the time of the query. Omit `model` from the request to use the current model.
+Capabilities include the same model information in `runtime` and advertise
+`generation_model_selection: true`.
 
 ### Recipe feature declarations
 
@@ -232,9 +203,8 @@ Default-enabled features are `img2img`, `mask_image`, `lora`, `vae_tiling`,
 
 A `control_net` slot enables `controlnet`, `ip_adapter` enables `ip_adapter`,
 `high_noise_diffusion_model` enables `high_noise`, and `tae`/`taesd` enables `preview_tae`, unless explicitly disabled.
-ControlNet controls are shown when previewing a supporting recipe, even before
-a model file is selected. High-noise and TAE controls additionally require their
-component to be selected. Runtime capabilities require the component to be loaded.
+ControlNet, IP-Adapter, high-noise, TAE preview and audio reference controls
+also depend on the selected component files.
 PuLID disables SLG while selected.
 Image-only and video-only inputs are filtered by the active generation mode.
 Eta depends on the selected sampler; SCM fields only apply to DBCache,
@@ -303,12 +273,9 @@ supported directories; they cannot redefine or restrict its search directories.
 At least one required `model` or `diffusion_model` slot is necessary.
 
 An optional top-level `models` object maps slot IDs to file IDs, providing
-recipe-local defaults for component selection. A load request may omit
-`models` entirely and load with the recipe's defaults. Selections sent in the
-request always override recipe defaults, slot by slot. An empty string
-disables a slot's recipe default (omitting the slot selects it); the empty
-key is then normalized out of the reported selection, so for slots without a
-recipe default an empty selection loads identically to an omitted one.
+recipe-local defaults for component selection. Omitting `model.models` uses
+the recipe's defaults. Explicit selections override recipe defaults slot by
+slot. An empty string disables the default for an optional slot.
 
 `size_multiple` is a positive integer from 1 to 4096 that declares the width and
 height increment used by the web UI. It defaults to `8` when omitted; the UI also
@@ -418,7 +385,7 @@ Supported defaults:
 
 Other generation parameters continue to use startup defaults unless explicitly
 supplied by the generation request. Built-in Wan recipes provide video defaults;
-use `/sdcpp/v1/vid_gen` after loading a video model.
+use `/sdcpp/v1/vid_gen` with a video model.
 LoRAs are merged from `loras/` and `Lora/` in every model root unless
 `--lora-model-dir` is supplied.
 
@@ -529,12 +496,7 @@ Native extension fields:
 
 Uploaded images are decoded at their original dimensions. The first decoded
 image establishes the generation dimensions if `size` is omitted. Input
-geometry follows `image_preprocess`: references preserve their dimensions by
-default, while init and mask use the generation canvas preset.
-
-Reference encoding then follows model presets and `ref_image_args`. To skip
-input geometry for references and disable resizing before VAE encoding, include
-this in `prompt`:
+geometry follows the selected model's default input rules.
 
 Uploads are reference images by default. With a multipart `mask` or a
 `mask_image` in `sd_cpp_extra_args`, the first successfully decoded upload
@@ -913,7 +875,6 @@ Top-level fields:
 | `schedulers` | `array<string>` | Available schedulers |
 | `loras` | `array<object>` | Available LoRA entries |
 | `upscalers` | `array<object>` | Available highres upscalers, built-in and model-backed |
-| `upscale` | `boolean` | Whether a compatible RGB ESRGAN model is available for `POST /sdcpp/v1/upscale` |
 | `preview_modes` | `array<string>` | Available preview modes, e.g. `["none", "proj", "tae", "vae"]` |
 | `media_view` | `boolean` | Whether the media view endpoint is enabled |
 | `media_output` | `object`, optional | Configured output directory spellings in `paths` for matching DGL paths in the editor. `case_insensitive` is `true` on Windows. Omitted for the default directory or when media view is disabled. |
@@ -960,7 +921,6 @@ Shared nested fields:
 | --- | --- | --- |
 | `upscalers[].name` | `string` | Built-in name or model stem; use this value in `hires.upscaler` |
 | `upscalers[].model` | `boolean` | True for a model-backed upscaler, false for a built-in scaling filter |
-| `upscalers[].image_upscale` | `boolean` | Whether this model can be selected by `POST /sdcpp/v1/upscale`; false for latent upscalers and built-in filters |
 
 Built-in entries include `None`, `Lanczos`, `Nearest`, `Latent`, `Latent (nearest)`, `Latent (nearest-exact)`, `Latent (antialiased)`, `Latent (bicubic)`, and `Latent (bicubic antialiased)`. Model-backed entries are scanned from the top level of `--hires-upscalers-dir`; subdirectories are not scanned.
 
@@ -974,8 +934,6 @@ Built-in entries include `None`, `Lanczos`, `Nearest`, `Latent`, `Latent (neares
 | `limits.max_height` | `integer` |
 | `limits.max_batch_count` | `integer` |
 | `limits.max_queue_size` | `integer` |
-| `limits.max_upscale_width` | `integer` |
-| `limits.max_upscale_height` | `integer` |
 
 Shared default fields used by both `img_gen` and `vid_gen`:
 
@@ -1018,7 +976,7 @@ Shared default fields used by both `img_gen` and `vid_gen`:
 | `output_format` | `string` |
 | `output_compression` | `integer` |
 
-`vae_tiling_params.tile_size_w` and `tile_size_h` are in **image pixels**, with `0` selecting the 256-pixel default. Both encode and decode use these sizes without an encoding multiplier. Positive `rel_size_w`/`rel_size_h` values override the corresponding absolute size: values up to 1 are dimension fractions, and values greater than 1 are target tile counts. Set `enabled` to use spatial tiling. Sizes are aligned down to the VAE scale factor and capped at the input dimensions; explicit sizes below the minimum supported tile size are rejected. These fields previously used latent units; see [VAE tiling](../../docs/performance.md#use-vae-tiling-to-reduce-encode-and-decode-memory-usage) for migration and OOM retry behavior.
+`vae_tiling_params.tile_size_w` and `tile_size_h` are in **image pixels**, with `0` selecting the 256-pixel default. Both encode and decode use these sizes without an encoding multiplier. Positive `rel_size_w`/`rel_size_h` values override the corresponding absolute size: values up to 1 are dimension fractions, and values greater than 1 are target tile counts. Set `enabled` to use spatial tiling. Sizes are aligned down to the VAE scale factor and capped at the input dimensions; explicit sizes below the minimum supported tile size are rejected. These fields previously used latent units; see [VAE tiling](../../docs/guides/performance.md#use-vae-tiling-to-reduce-encode-and-decode-memory-usage) for migration and OOM retry behavior.
 
 `vae_tiling_params.extra_tiling_args` accepts a key=value list. Supported video VAEs accept `temporal_tile_frames` (alias `temporal_tile_size`, default `4`) and `temporal_tile_overlap` (default `1`). Wan2.2 TI2V 5B uses `temporal_decode_frames` (default `1`) to decode multiple latent frames per forward pass, trading additional memory for throughput; other model versions ignore this option.
 LTX and Wan preserve causal state between temporal tiles. Hunyuan Video and TAEHV use overlap blending. MiniMax H3 keeps its model-specific fixed temporal windows because its latent-to-frame mapping is non-linear.
@@ -1028,8 +986,6 @@ LTX and Wan preserve causal state between temporal tiles. Hunyuan Video and TAEH
 | Field | Type |
 | --- | --- |
 | `batch_count` | `integer` |
-| `ref_image_args` | `string` |
-| `increase_ref_index` | `boolean` |
 | `control_strength` | `number` |
 | `control_type` | `string` |
 | `ip_adapter_strength` | `number` |
@@ -1052,7 +1008,6 @@ High-noise defaults are included when the configured model has a high-noise stag
 | --- | --- |
 | `video_frames` | `integer` |
 | `fps` | `integer` |
-| `ref_image_args` | `string` |
 | `moe_boundary` | `number` |
 | `vace_strength` | `number` |
 | `high_noise_sample_params` | `object` |
@@ -1126,52 +1081,6 @@ Typical status codes:
 - `404 Not Found`
 - `410 Gone`
 
-#### `POST /sdcpp/v1/upscale`
-
-Runs one RGB ESRGAN upscaler over an image, with no generation involved. Latent upscaler models remain available for hires generation but cannot be used here.
-
-This is the HTTP equivalent of `sd-cli -M upscale`: no diffusion model, text
-encoder or sampling is used, so it is fast enough to answer synchronously and
-does not create a job.
-
-Request fields:
-
-| Field | Type | Notes |
-| --- | --- | --- |
-| `image` | `string` | Required. Base64 or data URL image |
-| `upscaler` | `string` | A name from `upscalers` with `image_upscale: true`; the first compatible entry when omitted |
-| `repeats` | `integer` | Run the upscaler this many times, 1 to 4 (default `1`) |
-| `tile_size` | `integer` | Tile size, defaulting to the server's `--upscale-tile-size` |
-| `output_format` | `string` | `png`, `jpeg`, or `webp` when built with WebP support (default `png`); unsupported formats return 400 |
-| `output_compression` | `integer` | Range is clamped to `0..100` |
-
-Response fields:
-
-| Field | Type | Notes |
-| --- | --- | --- |
-| `images` | `array<object>` | One image |
-| `images[].index` | `integer` | |
-| `images[].b64_json` | `string` | Base64-encoded image bytes |
-| `upscaler` | `string` | The upscaler actually used |
-| `scale` | `integer` | The model's scale factor |
-| `repeats` | `integer` | How many times it was run |
-| `width` | `integer` | Result width |
-| `height` | `integer` | Result height |
-| `output_format` | `string` | Final encoded image format |
-
-Typical status codes:
-
-- `200 OK`
-- `400 Bad Request` (invalid request, unsupported output format, unreadable image, incompatible upscaler, or output dimensions exceeding the limit)
-- `500 Internal Server Error`
-
-Notes:
-
-- Final output dimensions, including all repeats, must not exceed 8192 pixels on either axis (`limits.max_upscale_width` and `limits.max_upscale_height`). Requests exceeding this bound are rejected before upscaling.
-- The upscaler models are three-channel; alpha is not preserved.
-- The request holds the generation context lock, so an upscale and a
-  generation never run on the device at the same time.
-
 #### `POST /sdcpp/v1/jobs/{id}/cancel`
 
 Cancels a queued image, video, or DGL job immediately, or requests interruption
@@ -1202,8 +1111,6 @@ Example:
   "strength": 0.75,
   "seed": -1,
   "batch_count": 1,
-  "ref_image_args": "",
-  "increase_ref_index": false,
   "control_strength": 0.9,
   "control_type": "",
   "ip_adapter_strength": 1.0,
@@ -1265,12 +1172,6 @@ Example:
   "scm_mask": "",
   "scm_policy_dynamic": true,
 
-  "start_at_step": 0,
-  "end_at_step": -1,
-  "add_noise": "on",
-  "latent_in": "",
-  "latent_out": "",
-
   "preview": "none",
   "preview_interval": 1,
 
@@ -1278,8 +1179,6 @@ Example:
   "output_compression": 100
 }
 ```
-
-`start_at_step`, `end_at_step`, `add_noise` (`on` or `off`, or a boolean), `latent_in` and `latent_out` continue a sampling window. Paths are files on the server machine. `latent_out` may be indexed when `batch_count` is greater than 1. `latent_in` and `add_noise: off` require `batch_count` 1. Omitting them is a normal full sample. The step window is not part of the conditioning cache key, so repeating a prompt with a new window reuses cached text embeddings.
 
 ### LoRA Rules
 
@@ -1289,16 +1188,13 @@ Example:
 
 ### Image Encoding Rules
 
-Native image/video requests and SDAPI accept `image_preprocess` as a rule string
-or array of rule strings. OpenAI-compatible requests can supply it in
-`sd_cpp_extra_args`. See [Image preprocessing](../../docs/image_preprocessing.md)
-for one-time input geometry, native-resolution decoding, mask alignment, and
-`canny=true` for edge detection on any supported image input.
+Native generation follows model defaults. Custom input geometry and reference
+conditioning use DGL tensor operations. See
+[Image preprocessing](../../docs/guides/image_preprocessing.md) and
+[Image editing](../../docs/guides/edit.md).
 
-Image generation also accepts `ref_image_args` as a string (for example,
-`"resize_before_vae=false"`) in native and SDAPI requests, or through
-`sd_cpp_extra_args` in OpenAI-compatible requests. It controls downstream
-reference encoding and is independent of input geometry rules.
+The former `image_preprocess` rule field is rejected. Use the DGL execution
+endpoint for custom preprocessing.
 
 Any image field accepts:
 
@@ -1318,7 +1214,7 @@ and `ref_images[]`. RGB-only models drop it, so sending RGBA is safe for every m
 
 If omitted or null:
 
-- single-image fields map to an empty `sd_image_t`
+- single-image fields clear the corresponding image tensor
 - array fields map to an empty C-style array, represented as `pointer = nullptr` and `count = 0`
 
 ### Field Mapping Summary
@@ -1335,9 +1231,6 @@ Top-level scalar fields:
 | `strength` | `number` |
 | `seed` | `integer` |
 | `batch_count` | `integer` |
-| `ref_image_args` | `string` |
-| `image_preprocess` | `string \| array<string>` |
-| `increase_ref_index` | `boolean` |
 | `control_strength` | `number` |
 | `control_type` | `string` |
 | `ip_adapter_strength` | `number` |
@@ -1514,7 +1407,8 @@ Example cancelled job:
 `POST /sdcpp/v1/img_gen` may return:
 
 - `202 Accepted` when the job is created
-- `400 Bad Request` for an empty body, unsupported model mode, invalid JSON, or invalid generation parameters
+- `400 Bad Request` for an invalid model selection, an unsupported current model mode, or invalid request parameters
+- `503 Service Unavailable` when the request uses the current model and the server has none configured
 - `429 Too Many Requests` when the job queue is full
 - `500 Internal Server Error` for unexpected server exceptions during submission
 
@@ -1572,7 +1466,6 @@ Example:
   "seed": -1,
   "video_frames": 33,
   "fps": 16,
-  "ref_image_args": "",
   "moe_boundary": 0.875,
   "vace_strength": 1.0,
 
@@ -1631,11 +1524,10 @@ Example:
 - Images retain request order and correspond to `<Picture 1>`, `<Picture 2>`, and so on in the prompt.
 - For MiniMax-H3, non-empty `ref_images` cannot be combined with `init_image` or `end_image`. A conflicting API request fails during generation; the WebUI checks this before submission.
 - MiniMax-H3 does not support `control_frames`; leave that array empty.
-- `ref_image_args` applies to `vid_gen`; MiniMax-H3 honors `ref_image_size` there (`match` default, `max` for a 2048 px short edge). Only references above the limit are downscaled; each axis is then snapped to the nearest 32 px multiple.
 - Other video model families currently ignore `ref_images`.
 - `features_by_mode.vid_gen` does not currently advertise `ref_images`; its absence is not an indication that MiniMax-H3 reference images are unsupported.
 
-See [MiniMax-H3 reference conditioning](../../docs/minimax_h3.md#reference-to-audio-video-conditioning) for model requirements and prompt examples.
+See [MiniMax-H3 reference conditioning](../../docs/models/minimax_h3.md#reference-to-audio-video-conditioning) for model requirements and prompt examples.
 
 ### LoRA Rules
 
@@ -1684,7 +1576,7 @@ such as H.264 MP4 through the
 
 If omitted or null:
 
-- single-image fields map to an empty `sd_image_t`
+- single-image fields clear the corresponding image tensor
 - array fields map to an empty C-style array, represented as `pointer = nullptr` and `count = 0`
 
 ### Field Mapping Summary
@@ -1702,7 +1594,6 @@ Top-level scalar fields:
 | `seed` | `integer` |
 | `video_frames` | `integer` |
 | `fps` | `integer` |
-| `ref_image_args` | `string` |
 | `moe_boundary` | `number` |
 | `vace_strength` | `number` |
 | `preview` | `string` |
@@ -1846,19 +1737,21 @@ to the loaded model:
 
 | Model family | Frame alignment | Fixed FPS |
 | --- | --- | --- |
-| Wan, HunyuanVideo, LingBot | `4n + 1`, round down | Wan 2.2 S2V: 16 |
-| LTX | `8n + 1`, round down | None |
+| Wan, HunyuanVideo, LingBot | `4n + 1`, round up | Wan 2.2 S2V: 16 |
+| LTX | `8n + 1`, round up | None |
 | MiniMax-H3 | `17n + 5`, round up, minimum 5 | 24 |
-| AnimateDiff | Whole frames, maximum 32 | None |
+
+AnimateDiff requires an explicit DGL workflow rather than the native video
+generation API.
 
 Wan examples:
 
 - `video_frames = 33` stays `33`
-- `video_frames = 34` becomes `33`
-- `video_frames = 32` becomes `29`
+- `video_frames = 34` becomes `37`
+- `video_frames = 32` becomes `33`
 
-At 16 FPS, a 5-second target requests 80 frames and aligns to 77 frames for Wan,
-or approximately 4.813 seconds. Audio-driven generation and temporal upscaling
+At 16 FPS, a 5-second target requests 80 frames and aligns to 81 frames for Wan,
+or approximately 5.063 seconds. Audio-driven generation and temporal upscaling
 can change the final length. Use the completed job's actual decoded `frame_count`
 and `fps` for the final playback duration.
 
@@ -1935,7 +1828,8 @@ Example cancelled job:
 `POST /sdcpp/v1/vid_gen` may return:
 
 - `202 Accepted` when the job is created
-- `400 Bad Request` for an empty body, unsupported model mode, invalid JSON, invalid generation parameters, or an unsupported output format
+- `400 Bad Request` for an invalid model selection, an unsupported current model mode, invalid request parameters, or an unsupported output format
+- `503 Service Unavailable` when the request uses the current model and the server has none configured
 - `429 Too Many Requests` when the job queue is full
 - `500 Internal Server Error` for unexpected server exceptions during submission
 
@@ -2181,11 +2075,10 @@ MP4 and VP9/Opus WebM. See [DGL media input and output](../../docs/dgl.md#media-
 
 ## Actual generation parameters
 
-Generation responses expose the core `sdcpp.generation/v1` record as
-`generation_info`, independently of `embed_image_metadata`. Native async image
-result items and OpenAI image items contain the parameter snapshot with each
-image's actual seed and without `batch_count`. Native video
-results contain the video request snapshot. SD API `info.generation_info` is an array
+Generation responses expose the executed DGL source as `generation_info`,
+independently of `embed_image_metadata`. Native async image result items and
+OpenAI image items contain each image's source with its resolved seed. Native
+video results contain the sequence-wide source. SD API `info.generation_info` is an array
 aligned with `info.infotexts` and `info.all_seeds`; the outer `parameters` field
-remains the request echo. See [generation metadata](../../docs/generation_metadata.md)
-for field semantics, postprocessing and container storage.
+remains the request echo. See [generation metadata](../../docs/guides/generation_metadata.md)
+for source semantics and container storage.

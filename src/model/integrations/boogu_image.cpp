@@ -1,7 +1,7 @@
 #include "conditioning/llm_conditioner.h"
 #include "model/diffusion/boogu.hpp"
+#include "model_build_context.h"
 #include "model_definition.h"
-#include "pipeline/model_builders.h"
 
 static bool build_boogu_image(const sd::model_builders::Context& ctx, const TokenizerConfig& tokenizers, sd::model_builders::CoreRunners& result) {
     const auto* sd_ctx_params      = &ctx.params;
@@ -33,8 +33,8 @@ const std::vector<ModelDefinition>& boogu_image_definitions() {
             ModelDefinition definition;
             definition.version                        = VERSION_BOOGU_IMAGE;
             definition.geometry                       = {1, 16, 3};
-            definition.ref_image_preset               = "z_image_omni";
             definition.name                           = "Boogu Image";
+            definition.id                             = "boogu_image";
             definition.traits.is_dit                  = true;
             definition.traits.vae_kind                = ModelVAEKind::FLUX;
             definition.sampling                       = {FLOW_PRED, 3.16f};

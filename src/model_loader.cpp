@@ -16,9 +16,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include <fcntl.h>
-#include <unistd.h>
-
+#include "core/file_access.h"
 #include "core/util.h"
 #include "model_io/gguf_io.h"
 #include "model_io/safetensors_io.h"
@@ -194,7 +192,7 @@ void ModelLoader::add_tensor_storage(const TensorStorage& tensor_storage) {
 
 void ModelLoader::set_n_threads(int n_threads) {
     n_threads_ = n_threads > 0 ? n_threads : sd_get_num_physical_cores();
-    LOG_VERBOSE("using %d threads for model loading", n_threads_);
+    LOG_DEBUG("using %d threads for model loading", n_threads_);
 }
 
 bool ModelLoader::init_from_file(const std::string& file_path, const std::string& prefix) {
@@ -208,31 +206,34 @@ bool ModelLoader::parse_file(const std::string& file_path, const std::string& pr
     }
     parsed_dependencies_.push_back(stamp);
     if (is_directory(file_path)) {
-        const std::string diffusers_index_path = path_join(file_path, "model_index.json");
-        const std::string diffusers_unet_path  = path_join(file_path, "unet/diffusion_pytorch_model.safetensors");
-        const bool has_diffusers_layout        = file_exists(diffusers_index_path) || file_exists(diffusers_unet_path);
-
+        const std::string diffusers_index_path   = path_join(file_path, "model_index.json");
+        const std::string diffusers_unet_path    = path_join(file_path, "unet/diffusion_pytorch_model.safetensors");
         const std::string safetensors_index_path = path_join(file_path, "model.safetensors.index.json");
-        if (!has_diffusers_layout && file_exists(safetensors_index_path)) {
-            LOG_INFO("load %s using root safetensors index", file_path.c_str());
+        bool has_index, has_unet, has_shard_index;
+        if (!inspect_optional_file(diffusers_index_path, has_index) ||
+            !inspect_optional_file(diffusers_unet_path, has_unet) ||
+            !inspect_optional_file(safetensors_index_path, has_shard_index))
+            return false;
+        if (!has_index && !has_unet && has_shard_index) {
+            LOG_VERBOSE("parse '%s' using root safetensors index, prefix = '%s'", file_path.c_str(), prefix.c_str());
             return parse_file(safetensors_index_path, prefix);
         }
-        LOG_INFO("load %s using diffusers format", file_path.c_str());
+        LOG_VERBOSE("parse '%s' using diffusers format, prefix = '%s'", file_path.c_str(), prefix.c_str());
         return init_from_diffusers_file(file_path, prefix);
     } else if (is_gguf_file(file_path)) {
-        LOG_INFO("load %s using gguf format", file_path.c_str());
+        LOG_VERBOSE("parse '%s' using gguf format, prefix = '%s'", file_path.c_str(), prefix.c_str());
         return init_from_gguf_file(file_path, prefix);
     } else if (ends_with(file_path, ".json")) {
-        LOG_INFO("load %s using safetensors index format", file_path.c_str());
+        LOG_VERBOSE("parse '%s' using safetensors index format, prefix = '%s'", file_path.c_str(), prefix.c_str());
         return init_from_safetensors_index_file(file_path, prefix);
     } else if (is_safetensors_file(file_path)) {
-        LOG_INFO("load %s using safetensors format", file_path.c_str());
+        LOG_VERBOSE("parse '%s' using safetensors format, prefix = '%s'", file_path.c_str(), prefix.c_str());
         return init_from_safetensors_file(file_path, prefix);
     } else if (is_torch_zip_file(file_path)) {
-        LOG_INFO("load %s using torch zip format", file_path.c_str());
+        LOG_VERBOSE("parse '%s' using torch zip format, prefix = '%s'", file_path.c_str(), prefix.c_str());
         return init_from_torch_zip_file(file_path, prefix);
     } else if (init_from_torch_legacy_file(file_path, prefix)) {
-        LOG_INFO("load %s using torch legacy format", file_path.c_str());
+        LOG_VERBOSE("parse '%s' using torch legacy format, prefix = '%s'", file_path.c_str(), prefix.c_str());
         return true;
     } else {
         if (file_exists(file_path)) {
@@ -244,7 +245,9 @@ bool ModelLoader::parse_file(const std::string& file_path, const std::string& pr
     }
 }
 
-void ModelLoader::convert_tensors_name() {
+void ModelLoader::convert_tensors_name(SDVersion version) {
+    if (version_ == VERSION_COUNT && version != VERSION_COUNT)
+        version_ = version;
     if (names_converted_) {
         return;
     }
@@ -266,8 +269,6 @@ bool ModelLoader::init_from_file_and_convert_name(const std::string& file_path, 
 /*================================================= GGUFModelLoader ==================================================*/
 
 bool ModelLoader::init_from_gguf_file(const std::string& file_path, const std::string& prefix) {
-    LOG_VERBOSE("init from '%s'", file_path.c_str());
-
     std::vector<TensorStorage> tensor_storages;
     std::string error;
     if (!read_gguf_file(file_path, tensor_storages, &error)) {
@@ -294,8 +295,6 @@ bool ModelLoader::init_from_gguf_file(const std::string& file_path, const std::s
 /*================================================= SafeTensorsModelLoader ==================================================*/
 
 bool ModelLoader::init_from_safetensors_file(const std::string& file_path, const std::string& prefix) {
-    LOG_VERBOSE("init from '%s', prefix = '%s'", file_path.c_str(), prefix.c_str());
-
     std::vector<TensorStorage> tensor_storages;
     std::string error;
     if (!read_safetensors_file(file_path, tensor_storages, &error, &metadata_, &parsed_tensor_names_[file_path])) {
@@ -320,8 +319,6 @@ bool ModelLoader::init_from_safetensors_file(const std::string& file_path, const
 }
 
 bool ModelLoader::init_from_safetensors_index_file(const std::string& file_path, const std::string& prefix) {
-    LOG_VERBOSE("init from safetensors index '%s', prefix = '%s'", file_path.c_str(), prefix.c_str());
-
     std::vector<std::string> shard_paths;
     std::string error;
     if (!read_safetensors_index_file(file_path, shard_paths, &error)) {
@@ -335,7 +332,7 @@ bool ModelLoader::init_from_safetensors_index_file(const std::string& file_path,
             return false;
         }
         parsed_dependencies_.push_back(stamp);
-        LOG_INFO("load %s using safetensors format", shard_path.c_str());
+        LOG_VERBOSE("parse '%s' using safetensors format, prefix = '%s'", shard_path.c_str(), prefix.c_str());
         if (!init_from_safetensors_file(shard_path, prefix)) {
             return false;
         }
@@ -366,8 +363,6 @@ bool ModelLoader::init_from_safetensors_index_file(const std::string& file_path,
 /*================================================= TorchLegacyModelLoader ==================================================*/
 
 bool ModelLoader::init_from_torch_legacy_file(const std::string& file_path, const std::string& prefix) {
-    LOG_VERBOSE("init from torch legacy '%s'", file_path.c_str());
-
     std::vector<TensorStorage> tensor_storages;
     std::string error;
     if (!read_torch_legacy_file(file_path, tensor_storages, &error)) {
@@ -394,8 +389,6 @@ bool ModelLoader::init_from_torch_legacy_file(const std::string& file_path, cons
 /*================================================= TorchZipModelLoader ==================================================*/
 
 bool ModelLoader::init_from_torch_zip_file(const std::string& file_path, const std::string& prefix) {
-    LOG_VERBOSE("init from '%s'", file_path.c_str());
-
     std::vector<TensorStorage> tensor_storages;
     std::string error;
     if (!read_torch_zip_file(file_path, tensor_storages, &error)) {
@@ -431,14 +424,12 @@ bool ModelLoader::init_from_diffusers_file(const std::string& file_path, const s
         return false;
     }
 
-    if (file_exists(vae_path) && !parse_file(vae_path, prefix + "vae.")) {
-        return false;
-    }
-    if (file_exists(clip_path) && !parse_file(clip_path, prefix + "te.")) {
-        return false;
-    }
-    if (file_exists(clip_g_path) && !parse_file(clip_g_path, prefix + "te.1.")) {
-        return false;
+    for (const auto& [path, component_prefix] : {std::pair{vae_path, "vae."},
+                                                 {clip_path, "te."},
+                                                 {clip_g_path, "te.1."}}) {
+        bool exists;
+        if (!inspect_optional_file(path, exists) || (exists && !parse_file(path, prefix + component_prefix)))
+            return false;
     }
     return true;
 }
@@ -541,10 +532,6 @@ SDVersion ModelLoader::get_sd_version() const {
         if (tensor_storage.name.find("model.diffusion_model.joint_blocks.") != std::string::npos) {
             return VERSION_SD3;
         }
-        if (tensor_storage.name.find("model.x_embedder.proj1.weight") != std::string::npos &&
-            tensor_storage_map.find("model.language_model.layers.0.self_attn.q_proj.weight") != tensor_storage_map.end()) {
-            return VERSION_HIDREAM_O1;
-        }
         if (tensor_storage.name.find("model.diffusion_model.transformer_blocks.0.attn.norm_added_q.weight") != std::string::npos &&
             tensor_storage_map.find("model.diffusion_model.transformer_blocks.0.img_mlp.w1.weight") != tensor_storage_map.end()) {
             return VERSION_LENS;
@@ -590,7 +577,8 @@ SDVersion ModelLoader::get_sd_version() const {
             return VERSION_LLADA_IMAGE;
         }
         if (tensor_storage.name.find("model.diffusion_model.cap_embedder.0.weight") != std::string::npos) {
-            if (tensor_storage_map.find("text_encoders.llm.connector.layers.0.self_attn.q_proj.weight") != tensor_storage_map.end()) {
+            if (tensor_storage_map.count("text_encoders.llm.connector.layers.0.self_attn.q_proj.weight") ||
+                tensor_storage_map.count("text_encoders.connector.layers.0.self_attn.q_proj.weight")) {
                 return VERSION_MING_IMAGE;
             }
             if (tensor_storage_map.find("model.diffusion_model.local_decoder.out_conv.weight") != tensor_storage_map.end()) {
@@ -816,21 +804,14 @@ SDVersion ModelLoader::get_sd_version() const {
     return VERSION_COUNT;
 }
 
-// The type a tensor will actually be loaded as: an override wins over the type
-// the file stores it in, so the reported stats match what runs.
-static ggml_type effective_wtype(const TensorStorage& tensor_storage) {
-    return tensor_storage.expected_type != GGML_TYPE_COUNT ? tensor_storage.expected_type
-                                                           : tensor_storage.type;
-}
-
 std::map<ggml_type, uint32_t> ModelLoader::get_wtype_stat() const {
     std::map<ggml_type, uint32_t> wtype_stat;
     for (auto& [name, tensor_storage] : tensor_storage_map) {
-        auto iter = wtype_stat.find(effective_wtype(tensor_storage));
+        auto iter = wtype_stat.find(tensor_storage.type);
         if (iter != wtype_stat.end()) {
             iter->second++;
         } else {
-            wtype_stat[effective_wtype(tensor_storage)] = 1;
+            wtype_stat[tensor_storage.type] = 1;
         }
     }
     return wtype_stat;
@@ -846,11 +827,11 @@ std::map<ggml_type, uint32_t> ModelLoader::get_conditioner_wtype_stat() const {
             continue;
         }
 
-        auto iter = wtype_stat.find(effective_wtype(tensor_storage));
+        auto iter = wtype_stat.find(tensor_storage.type);
         if (iter != wtype_stat.end()) {
             iter->second++;
         } else {
-            wtype_stat[effective_wtype(tensor_storage)] = 1;
+            wtype_stat[tensor_storage.type] = 1;
         }
     }
     return wtype_stat;
@@ -863,11 +844,11 @@ std::map<ggml_type, uint32_t> ModelLoader::get_diffusion_model_wtype_stat() cons
             continue;
         }
 
-        auto iter = wtype_stat.find(effective_wtype(tensor_storage));
+        auto iter = wtype_stat.find(tensor_storage.type);
         if (iter != wtype_stat.end()) {
             iter->second++;
         } else {
-            wtype_stat[effective_wtype(tensor_storage)] = 1;
+            wtype_stat[tensor_storage.type] = 1;
         }
     }
     return wtype_stat;
@@ -881,11 +862,11 @@ std::map<ggml_type, uint32_t> ModelLoader::get_vae_wtype_stat() const {
             continue;
         }
 
-        auto iter = wtype_stat.find(effective_wtype(tensor_storage));
+        auto iter = wtype_stat.find(tensor_storage.type);
         if (iter != wtype_stat.end()) {
             iter->second++;
         } else {
-            wtype_stat[effective_wtype(tensor_storage)] = 1;
+            wtype_stat[tensor_storage.type] = 1;
         }
     }
     return wtype_stat;
@@ -952,22 +933,6 @@ void ModelLoader::set_wtype_override(ggml_type wtype, std::string tensor_type_ru
     ++revision_;
 }
 
-// Convert every bf16 tensor to `dst_type`, ignoring the name exclusions of
-// tensor_should_be_converted: those keep norms, biases and embeddings at the
-// file's own type, which on a backend without bf16 means the load aborts.
-// Returns how many tensors were retyped.
-size_t ModelLoader::override_unsupported_bf16(ggml_type dst_type) {
-    size_t count = 0;
-    for (auto& [name, tensor_storage] : tensor_storage_map) {
-        if (tensor_storage.type != GGML_TYPE_BF16) {
-            continue;
-        }
-        tensor_storage.expected_type = dst_type;
-        count++;
-    }
-    return count;
-}
-
 void ModelLoader::process_model_files(bool enable_mmap, bool writable_mmap) {
     if (model_files_processed) {
         return;
@@ -1005,6 +970,7 @@ void ModelLoader::process_model_files(bool enable_mmap, bool writable_mmap) {
         fdata.tensors       = std::move(file_tensors);
 
         if (enable_mmap && !is_zip) {
+            sd::require_file_access(file_path, SD_DGL_FILE_READ_MODEL);
             LOG_VERBOSE("using mmap for I/O");
             std::unique_ptr<MmapWrapper> mmapped = MmapWrapper::create(file_path, writable_mmap);
             if (mmapped) {
@@ -1285,6 +1251,7 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
         if (tensors_to_process.empty()) {
             continue;
         }
+        sd::require_file_access(file_path, SD_DGL_FILE_READ_MODEL);
         if (log_progress) {
             log_printf(log_level, __FILE__, __LINE__, "loading %zu/%zu tensors from %s",
                        tensors_to_process.size(), file_tensors.size(), file_path.c_str());
@@ -1307,16 +1274,6 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
 
         for (int i = 0; i < n_threads; ++i) {
             workers.emplace_back([&, file_path, is_zip]() {
-                // pread, not ifstream: stdio refills in st_blksize units (4 KiB here), which
-                // turns one tensor into thousands of device requests (201 MB/s vs 3.1 GB/s).
-                struct PosixFile {
-                    int fd = -1;
-                    ~PosixFile() {
-                        if (fd >= 0) {
-                            close(fd);
-                        }
-                    }
-                } posix_file;
                 std::ifstream file;
                 zip_t* zip = nullptr;
                 if (is_zip) {
@@ -1327,8 +1284,8 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
                         return;
                     }
                 } else if (!mmapped) {
-                    posix_file.fd = open(file_path.c_str(), O_RDONLY);
-                    if (posix_file.fd < 0) {
+                    file.open(std::filesystem::u8path(file_path), std::ios::binary);
+                    if (!file.is_open()) {
                         LOG_ERROR("failed to open '%s'", file_path.c_str());
                         failed = true;
                         return;
@@ -1421,17 +1378,11 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
                                 return false;
                             }
                         } else {
-                            size_t done = 0;
-                            while (done < n) {
-                                ssize_t got = pread(posix_file.fd,
-                                                    buf + done,
-                                                    n - done,
-                                                    (off_t)(tensor_storage.offset + done));
-                                if (got <= 0) {
-                                    LOG_ERROR("read tensor data failed: '%s'", file_path.c_str());
-                                    return false;
-                                }
-                                done += (size_t) got;
+                            file.seekg(tensor_storage.offset);
+                            file.read(buf, n);
+                            if (!file) {
+                                LOG_ERROR("read tensor data failed: '%s'", file_path.c_str());
+                                return false;
                             }
                         }
                         return true;

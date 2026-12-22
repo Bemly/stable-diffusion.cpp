@@ -23,25 +23,6 @@ git pull origin master
 git submodule update --init --recursive
 ```
 
-## MSVC compilation parallelism
-
-MSVC builds limit parallel C/C++ compilation within each project by default.
-For `n` logical processors, the limit is `n` when `n <= 2`, `n - 1` when
-`3 <= n <= 8`, and `n - 2` when `n > 8`. The default is calculated when the
-build directory is first configured with this setting. Override it with
-`-DSD_MSVC_MP_COUNT=4`, or pass `-USD_MSVC_MP_COUNT` to recalculate it.
-
-For Visual Studio builds, keep project-level parallelism at one to avoid
-multiplying the per-project limit:
-
-```shell
-cmake --build build --config Release --parallel 1
-```
-
-This setting controls MSVC's `/MP` option, not CUDA compiler parallelism or a
-hard CPU usage limit. Other build tools, such as Ninja, schedule compilation
-jobs separately; use `cmake --build build --parallel N` to limit those jobs.
-
 ## Selecting a GGML source tree
 
 By default, sd.cpp builds the patched GGML submodule in `ggml/`. To build with
@@ -181,7 +162,7 @@ the old bundled path becomes `thirdparty/cutlass`, while custom paths and an
 empty disabled value are preserved. An explicitly set `SD_CUDA_CUTLASS_PATH`
 takes precedence. Non-CUDA builds do not require CUTLASS.
 
-## Build with HipBLAS
+## Build with HIPBLAS
 
 Use `-DSD_HIPBLAS=ON` for AMD GPU acceleration through HIP and hipBLAS.
 With patched GGML, compatible RDNA3, RDNA3.5 and RDNA4 targets also include
@@ -211,11 +192,54 @@ With ROCm installed, use the default CMake generator and host compilers:
 
 ```shell
 mkdir build && cd build
-if command -v rocminfo; then export GFX_NAME=$(rocminfo | awk '/ *Name: +gfx[1-9]/ {print $2; exit}'); else echo "rocminfo missing!"; fi
-if [ -z "${GFX_NAME}" ]; then echo "Error: Couldn't detect GPU!"; else echo "Building for GPU: ${GFX_NAME}"; fi
-cmake .. -G "Ninja" -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DSD_HIPBLAS=ON -DCMAKE_BUILD_TYPE=Release -DGPU_TARGETS=$GFX_NAME -DAMDGPU_TARGETS=$GFX_NAME -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+cmake .. -DSD_HIPBLAS=ON
 cmake --build . --config Release
 ```
+
+For an SDK outside the default installation path, set `ROCM_PATH` to its root
+and add `$ROCM_PATH/bin` to `PATH` before configuring. If its shared libraries
+are not on the system library search path, add `$ROCM_PATH/lib` and
+`$ROCM_PATH/lib64` to `LD_LIBRARY_PATH` when running the executable.
+
+**Windows**
+
+Follow the Windows environment setup in [Ninja](#ninja). The Windows HIP build
+requires ROCm Clang with Ninja; the Visual Studio generator is not supported.
+
+Set `HIP_PATH` to the SDK root. The HIP SDK installer normally sets this variable;
+for [ROCm wheels](https://github.com/ROCm/TheRock/blob/main/RELEASES.md), run
+`rocm-sdk init` and use `rocm-sdk path --root`. The build commands below cover
+both the installer and wheel SDK compiler layouts.
+
+For the wheel SDK, also set the device library path before building:
+
+```powershell
+$env:HIP_DEVICE_LIB_PATH = "$env:HIP_PATH\lib\llvm\amdgcn\bitcode"
+```
+
+Then configure and build:
+
+```powershell
+$env:ROCM_PATH = $env:HIP_PATH
+$env:PATH = "$env:HIP_PATH\bin;$env:HIP_PATH\lib\llvm\bin;$env:PATH"
+cmake -S . -B build-hip -G Ninja -DSD_HIPBLAS=ON -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=Release
+cmake --build build-hip --config Release
+```
+
+Keep the SDK's `bin` directory on `PATH` when running `build-hip\bin\sd-cli.exe`
+so its runtime DLLs can be found.
+
+**GPU targets and verification**
+
+CMake normally detects the installed GPU. To select a target explicitly or build
+on a machine without an AMD GPU, add `-DGPU_TARGETS=gfx1100` to the configure
+command (for example, for an RX 7900 XTX, XT, or GRE). For multiple targets, use a
+quoted list such as `-DGPU_TARGETS="gfx1100;gfx1200"`. Check AMD's
+[GPU specifications](https://rocm.docs.amd.com/en/latest/reference/gpu-specs.html)
+for the correct target; the installed SDK libraries must also support it.
+
+Use a fresh build directory when switching SDKs or compilers. Run the resulting
+`sd-cli --version` to check that the executable starts without loading a model.
 
 ## Build with MUSA
 
@@ -273,10 +297,8 @@ Currently, it supports only Adreno GPUs and is primarily optimized for Q4_0 type
 
 To build for Windows ARM please refers to [Windows 11 Arm64](https://github.com/ggml-org/llama.cpp/blob/master/docs/backend/OPENCL.md#windows-11-arm64)
 
-Building for Android:
-
-  Android NDK:
-       Download and install the Android NDK from the [official Android developer site](https://developer.android.com/ndk/downloads).
+For Android, prepare [Ninja](#ninja) and install the Android NDK from the
+[official Android developer site](https://developer.android.com/ndk/downloads).
 
 Setup OpenCL Dependencies for NDK:
 
@@ -308,7 +330,7 @@ You need to provide OpenCL headers and the ICD loader library to your NDK sysroo
       -DANDROID_PLATFORM=24 \
       -DANDROID_STL=c++_shared
 
-    ninja
+    cmake --build .
     # Replace <YOUR_NDK_PATH>
     # e.g., cp libOpenCL.so /path/to/android-ndk-r26c/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android
     sudo cp libOpenCL.so <YOUR_NDK_PATH>/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android
@@ -329,7 +351,7 @@ cmake .. -G Ninja \
   -DGGML_OPENMP=OFF \
   -DSD_OPENCL=ON
 
-ninja
+cmake --build .
 ```
 *(Note: Don't forget to include `LD_LIBRARY_PATH=/vendor/lib64` in your command line before running the binary)*
 
@@ -340,6 +362,9 @@ Using SYCL makes the computation run on the Intel GPU. Please make sure you have
 ```shell
 # Export relevant ENV variables
 source /opt/intel/oneapi/setvars.sh
+
+# Make and enter build dir
+mkdir build && cd build
 
 # Option 1: Use FP32 (recommended for better performance in most cases)
 cmake .. -DSD_SYCL=ON -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx

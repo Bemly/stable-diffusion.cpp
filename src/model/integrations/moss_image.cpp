@@ -2,7 +2,7 @@
 
 #include "conditioning/llm_conditioner.h"
 #include "model/diffusion/moss_image.hpp"
-#include "pipeline/model_builders.h"
+#include "model_build_context.h"
 
 static bool build_moss_image(const sd::model_builders::Context& ctx,
                              const TokenizerConfig& tokenizers,
@@ -25,6 +25,7 @@ const std::vector<ModelDefinition>& moss_image_definitions() {
         definition.version                        = VERSION_MOSS_IMAGE;
         definition.geometry                       = {1, 128, 3};
         definition.name                           = "MOSS-Image";
+        definition.id                             = "moss_image";
         definition.traits.is_dit                  = true;
         definition.traits.vae_kind                = ModelVAEKind::FLUX2;
         definition.sampling                       = {FLOW_PRED, 5.f};

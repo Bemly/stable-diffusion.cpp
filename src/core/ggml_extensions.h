@@ -4,6 +4,7 @@
 #include "ggml-backend.h"
 
 void sd_ggml_register_extensions(ggml_backend_t backend);
+void sd_ggml_rotate_convrot(float* values, int64_t width, int group);
 
 #ifndef SD_USE_UPSTREAM_GGML
 #include "ggml-ext.h"

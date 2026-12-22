@@ -1,5 +1,27 @@
 #include "core/ggml_extensions.h"
 
+#include <cmath>
+
+void sd_ggml_rotate_convrot(float* values, int64_t width, int group) {
+    if (group <= 1)
+        return;
+    const float scale = 1.f / std::sqrt(static_cast<float>(group));
+    for (int64_t i = 0; i < width; ++i)
+        values[i] *= scale;
+    for (int stride = 1; stride < group; stride *= 4) {
+        for (int64_t base = 0; base < width; base += 4 * stride) {
+            for (int j = 0; j < stride; ++j) {
+                const int64_t i = base + j;
+                const float a = values[i], b = values[i + stride], c = values[i + 2 * stride], d = values[i + 3 * stride];
+                values[i]              = a + b + c - d;
+                values[i + stride]     = a + b - c + d;
+                values[i + 2 * stride] = a - b + c + d;
+                values[i + 3 * stride] = -a + b + c + d;
+            }
+        }
+    }
+}
+
 #ifndef SD_USE_UPSTREAM_GGML
 #include "core/cpu/registration.h"
 #include "core/indexed_modulation.h"

@@ -13,7 +13,7 @@
 #include <vector>
 
 
-#include "runtime.h"
+#include "model_catalog.h"
 
 enum class AsyncJobKind {
     ImgGen,
@@ -62,6 +62,9 @@ struct AsyncGenerationJob {
     int64_t created_at   = unix_timestamp_now_ms();
     int64_t started_at   = 0;
     int64_t completed_at = 0;
+    std::unique_ptr<ServerModelSelection> model;
+    json request_body;
+    uint64_t model_revision = 0;
     ImgGenJobRequest img_gen;
     VidGenJobRequest vid_gen;
     std::string dgl_source;

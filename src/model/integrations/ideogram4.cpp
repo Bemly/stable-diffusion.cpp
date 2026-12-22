@@ -2,7 +2,6 @@
 #include "conditioning/llm_conditioner.h"
 #include "model_build_context.h"
 #include "model_definition.h"
-#include "pipeline/model_builders.h"
 
 static bool build_ideogram4(const sd::model_builders::Context& ctx, const TokenizerConfig& tokenizers, sd::model_builders::CoreRunners& result) {
     const auto& tensor_storage_map = ctx.tensor_storage_map;

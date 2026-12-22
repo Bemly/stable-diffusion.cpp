@@ -180,11 +180,8 @@ namespace Qwen {
 
         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* pe, const std::vector<QwenImage21Segment>& segments, const std::vector<ggml_tensor*>& masks, const QwenImage21PrefixCache& cache) {
             int64_t heads = x->ne[0] / dim_head;
-            // q, k and v read the same activation, which the tile loader rounds to half anyway
-            static const bool qkv_f16_off = getenv("TOSH_QWEN21_QKV_F16_DISABLE") != nullptr;
-            ggml_tensor* xin = !qkv_f16_off && x->type == GGML_TYPE_F32 ? ggml_cast(ctx->ggml_ctx, x, GGML_TYPE_F16) : x;
             auto project  = [&](const char* name) {
-                auto h = std::dynamic_pointer_cast<Linear>(blocks[name])->forward(ctx, xin);
+                auto h = std::dynamic_pointer_cast<Linear>(blocks[name])->forward(ctx, x);
                 return ggml_reshape_4d(ctx->ggml_ctx, h, dim_head, heads, x->ne[1], x->ne[2]);
             };
             auto q = project("to_q");
@@ -192,15 +189,8 @@ namespace Qwen {
             auto v = project("to_v");
             q      = std::dynamic_pointer_cast<RMSNorm>(blocks["norm_q"])->forward(ctx, q);
             k      = std::dynamic_pointer_cast<RMSNorm>(blocks["norm_k"])->forward(ctx, k);
-            // one pass over the table instead of the generic permute/repeat/mul/add chain
-            static const bool rope_table_off = getenv("TOSH_QWEN21_ROPE_TABLE_DISABLE") != nullptr;
-            auto rope = [&](ggml_tensor* t) {
-                const bool table_ok = t->type == GGML_TYPE_F32 && pe->type == GGML_TYPE_F32 && t->ne[3] == 1 &&
-                                      t->nb[0] == sizeof(float) && pe->ne[2] * 2 == t->ne[0] && pe->ne[3] == t->ne[2];
-                return rope_table_off || !table_ok ? Rope::apply_rope(ctx, t, pe) : ggml_rope_table(ctx->ggml_ctx, t, pe);
-            };
-            q      = rope(q);
-            k      = rope(k);
+            q      = Rope::apply_rope(ctx, q, pe);
+            k      = Rope::apply_rope(ctx, k, pe);
             if (cache.mode == QwenImage21PrefixCache::Mode::STORE) {
                 // Preserve query-first attention evaluation while writing each layer's
                 // prefix before its full-sequence K/V can accumulate across layers.
@@ -232,14 +222,6 @@ namespace Qwen {
                 auto prefix_k = ctx->load_cache_tensor(cache.name + ".k");
                 auto prefix_v = ctx->load_cache_tensor(cache.name + ".v");
                 GGML_ASSERT(prefix_k != nullptr && prefix_v != nullptr);
-                // flash attention reads F16 anyway: joining in F16 skips widening the prefix and
-                // narrowing the whole sequence again, with each value still rounded once
-                static const bool prefix_f16_off = getenv("TOSH_QWEN21_PREFIX_F16_DISABLE") != nullptr;
-                if (!prefix_f16_off && cache.flash_attn_used != nullptr &&
-                    prefix_k->type == GGML_TYPE_F16 && prefix_v->type == GGML_TYPE_F16) {
-                    k = ggml_cast(ctx->ggml_ctx, k, GGML_TYPE_F16);
-                    v = ggml_cast(ctx->ggml_ctx, v, GGML_TYPE_F16);
-                }
                 if (prefix_k->type != k->type) {
                     prefix_k = ggml_cast(ctx->ggml_ctx, prefix_k, k->type);
                 }
@@ -263,10 +245,6 @@ namespace Qwen {
             }
             auto to_out = std::dynamic_pointer_cast<Linear>(blocks["to_out.0"]);
             to_out->set_precision_flags(GGML_PRECISION_F32_VULKAN | GGML_PRECISION_F32_ROCM);
-            static const bool out_f16_off = getenv("TOSH_QWEN21_OUT_F16_DISABLE") != nullptr;
-            if (!out_f16_off && result->type == GGML_TYPE_F32 && ggml_is_contiguous(result)) {
-                result = ggml_cast(ctx->ggml_ctx, result, GGML_TYPE_F16);
-            }
             return to_out->forward(ctx, result);
         }
     };
@@ -311,29 +289,13 @@ namespace Qwen {
             h                           = std::dynamic_pointer_cast<LayerNorm>(blocks["img_norm2"])->forward(ctx, x);
             h                           = modulate(ctx, h, modulation[2], prefix_length);
             auto fused                  = blocks.find("img_mlp.gate_up");
-            static const bool swiglu_off = getenv("TOSH_QWEN21_SWIGLU_DISABLE") != nullptr;
-            if (fused != blocks.end() && !swiglu_off) {
-                // silu(gate) * up in one pass: chunking the fused output first copies both halves
-                static const bool gateup_f16_off = getenv("TOSH_QWEN21_GATEUP_F16_DISABLE") != nullptr;
-                if (!gateup_f16_off && h->type == GGML_TYPE_F32) {
-                    h = ggml_cast(ctx->ggml_ctx, h, GGML_TYPE_F16);
-                }
+            if (fused != blocks.end()) {
                 auto gate_up = std::dynamic_pointer_cast<Linear>(fused->second)->forward(ctx, h);
                 h            = ggml_swiglu(ctx->ggml_ctx, gate_up);
-            } else if (fused != blocks.end()) {
-                auto gate_up = std::dynamic_pointer_cast<Linear>(fused->second)->forward(ctx, h);
-                auto parts   = ggml_ext_chunk(ctx, gate_up, 2, 0);
-                h            = ggml_mul(ctx->ggml_ctx, parts[1], ggml_silu(ctx->ggml_ctx, parts[0]));
             } else {
                 auto gate = std::dynamic_pointer_cast<Linear>(blocks["img_mlp.gate_layer"])->forward(ctx, h);
                 h         = std::dynamic_pointer_cast<Linear>(blocks["img_mlp.proj"])->forward(ctx, h);
                 h         = ggml_swiglu_split(ctx->ggml_ctx, gate, h);
-            }
-            // the tile loader rounds activations to half anyway; narrowing first halves the
-            // bytes the down projection re-reads for every row block
-            static const bool down_f16_off = getenv("TOSH_QWEN21_DOWN_F16_DISABLE") != nullptr;
-            if (!down_f16_off && h->type == GGML_TYPE_F32) {
-                h = ggml_cast(ctx->ggml_ctx, h, GGML_TYPE_F16);
             }
             h = std::dynamic_pointer_cast<Linear>(blocks["img_mlp.out"])->forward(ctx, h);
             return ggml_add(ctx->ggml_ctx, x, modulate(ctx, h, modulation[3], prefix_length, true));
@@ -498,7 +460,7 @@ namespace Qwen {
                 return {};
             }
             static const std::vector<sd::Tensor<float>> empty_refs;
-            const auto& refs = inputs.ref_latents && inputs.ref_image_params.pass_to_dit ? *inputs.ref_latents : empty_refs;
+            const auto& refs = inputs.ref_latents ? *inputs.ref_latents : empty_refs;
             std::vector<std::pair<int64_t, int64_t>> shapes;
             for (const auto& ref : refs) {
                 if (ref.dim() != 4 || ref.shape()[2] != config.in_channels || ref.shape()[3] != 1) {

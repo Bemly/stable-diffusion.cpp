@@ -975,8 +975,6 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
     constexpr int NRB = SZ_SIMDGROUP * N_MM_BLOCK_X * N_MM_SIMD_GROUP_X;
 
     const bool has_tensor = ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->has_tensor;
-    const bool use_mm_manual = ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->use_mm_manual;
-    const bool use_mm_double_buffer = use_mm_manual && getenv("GGML_METAL_MM_DOUBLE_BUFFER_DISABLE") == nullptr;
 
     const bool bc_out = has_tensor
         ? (op->ne[0] % NRA != 0 || op->ne[1] % NRB != 0)
@@ -988,20 +986,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
     const int16_t r2   = (int16_t) (ne12 / op->src[0]->ne[2]);
     const int16_t r3   = (int16_t) (ne13 / op->src[0]->ne[3]);
 
-    // the 64x32 tile for short batches is opt-in until its subgroup mapping is rechecked
-    const bool narrow = use_mm_manual && !has_tensor && tsrc1 == GGML_TYPE_F32 && op->ne[1] <= 32 &&
-                        getenv("GGML_METAL_MM_NARROW_ENABLE") != nullptr;
-
-    // the manual path accumulates (k, k+1) pairs; a permuted KV view or bf16 needs float
-    // diffusion activations overflow half partials on some models, so float stays the default;
-    // TOSH_MM_ACC_HALF opts a model validated in half back into the faster path
-    static const bool acc_half = getenv("TOSH_MM_ACC_HALF") != nullptr;
-    const bool acc_f32 = use_mm_manual &&
-                         (!acc_half || !ggml_is_contiguous(op->src[0]) || tsrc0 == GGML_TYPE_BF16);
-
     snprintf(base, 256, "kernel_mul_mm_%s_%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1));
-    snprintf(name, 256, "%s_bci=%d_bco=%d_ne12=%d_ne13=%d_r2=%d_r3=%d_mm=%d_nr=%d_db=%d_af=%d",
-             base, bc_inp, bc_out, ne12, ne13, r2, r3, use_mm_manual, narrow, use_mm_double_buffer, acc_f32);
+    snprintf(name, 256, "%s_bci=%d_bco=%d_ne12=%d_ne13=%d_r2=%d_r3=%d",
+             base, bc_inp, bc_out, ne12, ne13, r2, r3);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -1013,10 +1000,6 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
         ggml_metal_cv_set_int16(cv, ne13,  FC_MUL_MM + 3);
         ggml_metal_cv_set_int16(cv, r2,    FC_MUL_MM + 4);
         ggml_metal_cv_set_int16(cv, r3,    FC_MUL_MM + 5);
-        ggml_metal_cv_set_bool(cv, use_mm_manual,         FC_MUL_MM + 8);
-        ggml_metal_cv_set_bool(cv, narrow,                FC_MUL_MM + 9);
-        ggml_metal_cv_set_bool(cv, use_mm_double_buffer,  FC_MUL_MM + 10);
-        ggml_metal_cv_set_bool(cv, acc_f32,               FC_MUL_MM + 11);
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 
@@ -1031,34 +1014,12 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
         res.smem = smem_a;
     } else {
         res.nr0 = 64;
-        res.nr1 = use_mm_manual ? (narrow ? 32 : 64) : 32;
+        res.nr1 = 32;
 
-        // the manual path fills 4 KiB of A and 4 KiB of B per tile, and 8 KiB more for
-        // the ping-pong buffer; the simdgroup path also reuses the A buffer for the
-        // bounds-checked store, so bc_out needs the full 8 KiB there
-        res.smem = use_mm_double_buffer ? 16384 : ((bc_out || use_mm_manual) ? 8192 : (4096 + 2048));
+        res.smem = bc_out ? 8192 : (4096 + 2048);
     }
 
-    res.nsg = (!has_tensor && use_mm_manual) ? (narrow ? 4 : 8) : N_MM_SIMD_GROUP_X * N_MM_SIMD_GROUP_Y;
-
-    return res;
-}
-
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_amd(ggml_metal_library_t lib, const ggml_tensor * op) {
-    char base[256];
-
-    snprintf(base, 256, "kernel_mul_mm_amd_%s", ggml_type_name(op->src[0]->type));
-
-    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, base);
-    if (!res.pipeline) {
-        res = ggml_metal_library_compile_pipeline(lib, base, base, nullptr);
-    }
-
-    // BM=64, BN=128, BK=32 fp32 staging: 64*32 + 32*(128+4) floats
-    res.nr0 = 64;
-    res.nr1 = 128;
-    res.nsg = 1;
-    res.smem = sizeof(float)*(64*32 + 32*132);
+    res.nsg = N_MM_SIMD_GROUP_X * N_MM_SIMD_GROUP_Y;
 
     return res;
 }
@@ -2173,99 +2134,6 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
     GGML_UNUSED(op);
 }
 
-// FA-RDNA2 self-written kernels (ported from llama.cpp-metal-exact)
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_amd_vec(
-        ggml_metal_library_t lib,
-        int32_t dk,
-        int32_t nbc,
-        bool    has_mask) {
-    char base[256];
-    char name[256];
-
-    snprintf(base, 256, "kernel_flash_attn_ext_amd_vec_dk%d_nbc%d", dk, nbc);
-    snprintf(name, 256, "%s_mask=%d", base, has_mask ? 1 : 0);
-
-    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
-    if (!res.pipeline) {
-        ggml_metal_cv_t cv = ggml_metal_cv_init();
-        ggml_metal_cv_set_bool(cv, has_mask, FC_FLASH_ATTN_EXT_AMD + 0);
-        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
-        ggml_metal_cv_free(cv);
-    }
-
-    return res;
-}
-
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_amd_tile(
-        ggml_metal_library_t lib,
-        int32_t dk,
-        int32_t nbc,
-        bool    has_mask) {
-    char base[256];
-    char name[256];
-
-    snprintf(base, 256, "kernel_flash_attn_ext_amd_tile_dk%d_nbc%d", dk, nbc);
-    snprintf(name, 256, "%s_mask=%d", base, has_mask ? 1 : 0);
-
-    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
-    if (!res.pipeline) {
-        ggml_metal_cv_t cv = ggml_metal_cv_init();
-        ggml_metal_cv_set_bool(cv, has_mask, FC_FLASH_ATTN_EXT_AMD + 0);
-        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
-        ggml_metal_cv_free(cv);
-    }
-
-    return res;
-}
-
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_amd_pf(
-        ggml_metal_library_t lib,
-        int32_t dk,
-        bool    has_mask) {
-    char base[256];
-    char name[256];
-
-    // the no-mask variant only exists for dk 64/128; dk 256 runs the masked one with the mask off
-    if (!has_mask && dk != 256) {
-        snprintf(base, 256, "kernel_flash_attn_ext_amd_pf_nomask_dk%d", dk);
-    } else {
-        snprintf(base, 256, "kernel_flash_attn_ext_amd_pf_dk%d", dk);
-    }
-    snprintf(name, 256, "%s_mask=%d", base, has_mask ? 1 : 0);
-
-    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
-    if (!res.pipeline) {
-        ggml_metal_cv_t cv = ggml_metal_cv_init();
-        ggml_metal_cv_set_bool(cv, has_mask, FC_FLASH_ATTN_EXT_AMD + 0);
-        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
-        ggml_metal_cv_free(cv);
-    }
-
-    // queries per threadgroup: the O accumulators stay near 32 registers per thread
-    res.nr0 = dk == 256 ? 32 : 64;
-
-    return res;
-}
-
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_amd_reduce(
-        ggml_metal_library_t lib,
-        int32_t dk) {
-    char base[256];
-    char name[256];
-
-    snprintf(base, 256, "kernel_flash_attn_ext_amd_reduce_dk%d", dk);
-    snprintf(name, 256, "%s", base);
-
-    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
-    if (!res.pipeline) {
-        ggml_metal_cv_t cv = ggml_metal_cv_init();
-        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
-        ggml_metal_cv_free(cv);
-    }
-
-    return res;
-}
-
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bin(ggml_metal_library_t lib, const ggml_tensor * op, int32_t n_fuse) {
     char base[256];
     char name[256];
@@ -2650,7 +2518,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_transpose_2
     return res;
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_2d(ggml_metal_library_t lib, const ggml_tensor * op, bool igemm) {
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_2d(ggml_metal_library_t lib, const ggml_tensor * op) {
     assert(op->op == GGML_OP_CONV_2D);
 
     GGML_ASSERT(ggml_is_contiguous(op->src[0]));
@@ -2661,20 +2529,12 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_2d(ggml_met
     char base[256];
     char name[256];
 
-    snprintf(base, 256, "kernel_conv_2d%s_%s_%s", igemm ? "_igemm" : "", ggml_type_name(op->src[0]->type), ggml_type_name(op->src[1]->type));
+    snprintf(base, 256, "kernel_conv_2d_%s_%s", ggml_type_name(op->src[0]->type), ggml_type_name(op->src[1]->type));
     snprintf(name, 256, "%s", base);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
         res = ggml_metal_library_compile_pipeline(lib, base, name, nullptr);
-    }
-
-    if (igemm) {
-        // 64x64 output tile over 8 subgroups; A and B tiles of 64x32 half, ping-ponged
-        res.nr0  = 64;
-        res.nr1  = 64;
-        res.nsg  = 8;
-        res.smem = 16384;
     }
 
     return res;
@@ -2703,7 +2563,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_2d_dw(ggml_
     return res;
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_3d(ggml_metal_library_t lib, const ggml_tensor * op, bool igemm) {
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_3d(ggml_metal_library_t lib, const ggml_tensor * op) {
     assert(op->op == GGML_OP_CONV_3D);
 
     GGML_ASSERT(ggml_is_contiguous(op->src[0]));
@@ -2714,19 +2574,12 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_3d(ggml_met
     char base[256];
     char name[256];
 
-    snprintf(base, 256, "kernel_conv_3d%s_%s_%s", igemm ? "_igemm" : "", ggml_type_name(op->src[0]->type), ggml_type_name(op->src[1]->type));
+    snprintf(base, 256, "kernel_conv_3d_%s_%s", ggml_type_name(op->src[0]->type), ggml_type_name(op->src[1]->type));
     snprintf(name, 256, "%s", base);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
         res = ggml_metal_library_compile_pipeline(lib, base, name, nullptr);
-    }
-
-    if (igemm) {
-        res.nr0  = 64;
-        res.nr1  = 64;
-        res.nsg  = 8;
-        res.smem = 16384;
     }
 
     return res;

@@ -1,4 +1,5 @@
 #include "backend_fit.h"
+#include "config.h"
 
 #include <algorithm>
 

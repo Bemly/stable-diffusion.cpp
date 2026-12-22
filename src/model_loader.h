@@ -46,11 +46,11 @@ public:
                            Overlay,
                            Isolated };
 
-private:
     struct FileStamp {
         std::string path;
         uintmax_t size = 0;
         std::filesystem::file_time_type modified;
+        bool exists = true;
     };
 
     using Dependencies = std::vector<FileStamp>;
@@ -106,8 +106,12 @@ public:
     ModelLoader();
 
     bool add_file(const std::string& path, const std::string& prefix = "", FileId* id = nullptr, bool force = false, FileScope scope = FileScope::Catalog);
+    bool set_file_prefix(FileId id, const std::string& prefix);
+    Dependencies dependencies(bool include_isolated = true) const;
+    static bool dependencies_changed(const Dependencies& dependencies, bool& changed);
     bool del_file(FileId id);
     uint64_t file_revision(FileId id) const;
+    bool same_weight_file(FileId id, size_t index, const ModelLoader& other, FileId other_id, size_t other_index) const;
     std::string file_path(FileId id) const;
     std::map<std::string, std::string> file_metadata(FileId id) const;
     ModelLoader file_reader(FileId id, SDVersion version) const;
@@ -120,7 +124,7 @@ public:
     uint64_t revision() const { return revision_; }
     FileVersions file_versions(const std::vector<std::string>& prefixes = {}) const;
     bool init_from_file(const std::string& file_path, const std::string& prefix = "");
-    void convert_tensors_name();
+    void convert_tensors_name(SDVersion version = VERSION_COUNT);
     bool init_from_file_and_convert_name(const std::string& file_path,
                                          const std::string& prefix = "",
                                          SDVersion version         = VERSION_COUNT);
@@ -134,7 +138,6 @@ public:
     const std::map<std::string, std::string>& get_metadata() const { return metadata_; }
     void set_n_threads(int n_threads);
     void set_wtype_override(ggml_type wtype, std::string tensor_type_rules = "");
-    size_t override_unsupported_bf16(ggml_type dst_type);
     void process_model_files(bool enable_mmap = false, bool writable_mmap = true);
     std::vector<MmapTensorStore> mmap_tensors(std::map<std::string, ggml_tensor*>& tensors,
                                               std::set<std::string> ignore_tensors = {},

@@ -6,6 +6,7 @@
 #import <Metal/Metal.h>
 
 #include <climits>
+#include <initializer_list>
 #include <memory>
 #include <vector>
 

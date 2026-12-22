@@ -1,8 +1,8 @@
 #include "conditioning/llm_conditioner.h"
 #include "model/diffusion/flux.hpp"
 #include "model/integrations/flux.hpp"
+#include "model_build_context.h"
 #include "model_definition.h"
-#include "pipeline/model_builders.h"
 
 static bool build_flux2(const sd::model_builders::Context& ctx, const TokenizerConfig& tokenizers, sd::model_builders::CoreRunners& result) {
     const auto* sd_ctx_params      = &ctx.params;
@@ -36,8 +36,8 @@ const std::vector<ModelDefinition>& flux2_definitions() {
             ModelDefinition definition;
             definition.version                          = VERSION_FLUX2;
             definition.geometry                         = {1, 128, 3};
-            definition.ref_image_preset                 = "flux2";
             definition.name                             = "Flux.2";
+            definition.id                               = "flux2";
             definition.traits.is_dit                    = true;
             definition.traits.vae_kind                  = ModelVAEKind::FLUX2;
             definition.sampling                         = {FLUX_FLOW_PRED, 1.0f};
@@ -51,8 +51,8 @@ const std::vector<ModelDefinition>& flux2_definitions() {
             ModelDefinition definition;
             definition.version                          = VERSION_FLUX2_KLEIN;
             definition.geometry                         = {1, 128, 3};
-            definition.ref_image_preset                 = "flux2";
             definition.name                             = "Flux.2 klein";
+            definition.id                               = "flux2_klein";
             definition.traits.is_dit                    = true;
             definition.traits.vae_kind                  = ModelVAEKind::FLUX2;
             definition.sampling                         = {FLUX_FLOW_PRED, 1.0f};
@@ -66,8 +66,8 @@ const std::vector<ModelDefinition>& flux2_definitions() {
             ModelDefinition definition;
             definition.version                        = VERSION_SEFI_IMAGE;
             definition.geometry                       = {1, 144, 3};
-            definition.ref_image_preset               = "flux2";
             definition.name                           = "SeFi-Image";
+            definition.id                             = "sefi_image";
             definition.traits.is_dit                  = true;
             definition.traits.vae_kind                = ModelVAEKind::FLUX2;
             definition.sampling                       = {SEFI_FLOW_PRED, INFINITY};

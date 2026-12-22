@@ -48,6 +48,7 @@ public:
         bool required               = false;
         ModelLoader::FileId file_id = 0;
         uint64_t file_revision      = 0;
+        std::weak_ptr<LoraModel> prepared;
     };
 
 private:
@@ -147,24 +148,24 @@ public:
     ModelLoader::FileVersions source_versions(const std::set<ModelComponent>& components, const ModelLoader& loader) const;
     size_t registered_params_size(const std::set<ModelComponent>& components) const;
 
-    void prepare_file_io() { model_loader_.process_model_files(enable_mmap_, writable_mmap_); }
+    void prepare_file_io() { default_resource_.model_loader_.process_model_files(default_resource_.enable_mmap_, default_resource_.writable_mmap_); }
     bool load_float_tensor(const std::string& name, std::vector<float>& data) {
-        return model_loader_.load_float_tensor(name, data, n_threads_, enable_mmap_);
+        return default_resource_.model_loader_.load_float_tensor(name, data, default_resource_.n_threads_, default_resource_.enable_mmap_);
     }
 
     void set_n_threads(int n_threads) {
-        n_threads_ = n_threads;
-        model_loader_.set_n_threads(n_threads);
+        default_resource_.n_threads_ = n_threads;
+        default_resource_.model_loader_.set_n_threads(n_threads);
     }
     void set_segmented_compute_disabled(bool disabled) {
-        segmented_compute_disabled_ = disabled;
+        default_resource_.segmented_compute_disabled_ = disabled;
     }
-    void set_prefetch_disabled(bool disabled) { prefetch_disabled_ = disabled; }
-    void set_enable_mmap(bool enable_mmap) { enable_mmap_ = enable_mmap; }
-    void set_writable_mmap(bool writable_mmap) { writable_mmap_ = writable_mmap; }
+    void set_prefetch_disabled(bool disabled) { default_resource_.prefetch_disabled_ = disabled; }
+    void set_enable_mmap(bool enable_mmap) { default_resource_.enable_mmap_ = enable_mmap; }
+    void set_writable_mmap(bool writable_mmap) { default_resource_.writable_mmap_ = writable_mmap; }
     void set_common_ignore_tensors(std::set<std::string> ignore_tensors);
     bool prepare_lora_sources(std::vector<LoraSpec>& loras);
-    bool set_loras(std::vector<LoraSpec> loras, SDVersion version);
+    bool set_loras(std::vector<LoraSpec> loras, SDVersion version, std::set<std::string> targets = {});
     void set_split_buffer_type(ggml_backend_t compute_backend, ggml_backend_buffer_type_t split_buft, const std::vector<std::pair<ggml_backend_t, size_t>>& device_limits);
 
     static bool tensor_shape_supports_split_buffer(const ggml_tensor* tensor) { return Residency::tensor_shape_supports_split_buffer(tensor); }

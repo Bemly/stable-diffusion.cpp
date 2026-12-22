@@ -105,9 +105,11 @@ algorithm derivations, and development history out of usage guides. Keep task-sp
 profiling logs, numerical comparison procedures, and test artifacts local, and
 summarize relevant verification results in the PR description.
 
-## README UI Listings
+## Application and UI Listings
 
-The [UIs list in the README](README.md#uis) only includes open-source projects that use `stable-diffusion.cpp` as a backend. Do not submit PRs to add closed-source UIs.
+The [applications and UIs list](docs/ecosystem.md#applications-and-uis) only
+includes open-source projects that use `stable-diffusion.cpp` as a backend.
+Do not submit PRs to add closed-source applications or UIs.
 
 ## Server Recipes
 
@@ -140,7 +142,8 @@ Naming conventions:
 
 Some older code in the project may not fully follow the current conventions. Please do not submit PRs that only rewrite existing code to match style rules.
 
-When adding or modifying model implementations, follow the model config and weight detection conventions in [docs/model_config.md](docs/model_config.md).
+When adding or modifying model implementations, follow the
+[model config and weight detection conventions](docs/development/model_config.md).
 
 ## Tokenizer Data
 

@@ -2,7 +2,6 @@
 #include "conditioning/llm_conditioner.h"
 #include "model_build_context.h"
 #include "model_definition.h"
-#include "pipeline/model_builders.h"
 
 static bool build_iris(const sd::model_builders::Context& ctx, const TokenizerConfig& tokenizers, sd::model_builders::CoreRunners& result) {
     const auto* sd_ctx_params      = &ctx.params;
@@ -28,6 +27,7 @@ const std::vector<ModelDefinition>& iris_definitions() {
             definition.version                        = VERSION_IRIS;
             definition.geometry                       = {16, 3, 3};
             definition.name                           = "Iris-3B";
+            definition.id                             = "iris_3b";
             definition.traits.is_dit                  = true;
             definition.traits.fake_vae                = true;
             definition.sampling                       = {FLOW_PRED, 4.f};

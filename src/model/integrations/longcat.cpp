@@ -1,7 +1,7 @@
 #include "conditioning/llm_conditioner.h"
 #include "model/diffusion/flux.hpp"
+#include "model_build_context.h"
 #include "model_definition.h"
-#include "pipeline/model_builders.h"
 
 static bool build_longcat(const sd::model_builders::Context& ctx, const TokenizerConfig& tokenizers, sd::model_builders::CoreRunners& result) {
     const auto* sd_ctx_params      = &ctx.params;
@@ -34,8 +34,8 @@ const std::vector<ModelDefinition>& longcat_definitions() {
             ModelDefinition definition;
             definition.version                        = VERSION_LONGCAT;
             definition.geometry                       = {1, 16, 3};
-            definition.ref_image_preset               = "longcat";
             definition.name                           = "Longcat-Image";
+            definition.id                             = "longcat_image";
             definition.traits.is_dit                  = true;
             definition.traits.vae_kind                = ModelVAEKind::FLUX;
             definition.sampling                       = {FLUX_FLOW_PRED, 3.0f};

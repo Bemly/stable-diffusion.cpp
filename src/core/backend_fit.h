@@ -3,6 +3,10 @@
 
 #include "ggml.h"
 
+namespace sd {
+    struct TilingConfig;
+}
+
 namespace sd::backend_fit {
 
     bool prepare_vae_tiling_retry(sd::TilingConfig& tiling_params,

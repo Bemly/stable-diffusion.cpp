@@ -2,7 +2,6 @@
 #include "conditioning/llm_conditioner.h"
 #include "model_build_context.h"
 #include "model_definition.h"
-#include "pipeline/model_builders.h"
 
 static bool build_minimax_h3(const sd::model_builders::Context& ctx, const TokenizerConfig& tokenizers, sd::model_builders::CoreRunners& result) {
     const auto* sd_ctx_params      = &ctx.params;
@@ -35,6 +34,7 @@ const std::vector<ModelDefinition>& minimax_h3_definitions() {
             definition.version                          = VERSION_MINIMAX_H3;
             definition.geometry                         = {2, 24, 3};
             definition.name                             = "MiniMax-H3";
+            definition.id                               = "minimax_h3";
             definition.traits.is_dit                    = true;
             definition.traits.supports_video_generation = true;
             definition.traits.vae_kind                  = ModelVAEKind::MINIMAX_H3;
@@ -49,18 +49,18 @@ const std::vector<ModelDefinition>& minimax_h3_definitions() {
             ModelDefinition definition                  = result.front();
             definition.version                          = VERSION_MINIMAX_H3_IMAGE;
             definition.name                             = "MiniMax-H3-Image";
+            definition.id                               = "minimax_h3_image";
             definition.traits.supports_video_generation = false;
             definition.sampling.default_flow_shift      = 1.f;
-            definition.ref_image_preset                 = "qwen";
             result.push_back(std::move(definition));
         }
         {
             ModelDefinition definition                  = result.front();
             definition.version                          = VERSION_P_H3_IMAGE;
             definition.name                             = "P-H3-Image";
+            definition.id                               = "p_h3_image";
             definition.traits.supports_video_generation = false;
             definition.sampling.default_flow_shift      = 1.f;
-            definition.ref_image_preset                 = "qwen";
             result.push_back(std::move(definition));
         }
         return result;

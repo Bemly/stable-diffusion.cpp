@@ -7,7 +7,9 @@
 #include <cwctype>
 #include <functional>
 #include <iomanip>
+#include <limits>
 #include <sstream>
+#include <string_view>
 #include <thread>
 #include <unordered_set>
 #include <utility>
@@ -15,6 +17,7 @@
 #include "common/log.h"
 #include "common/media_io.h"
 #include "common/resource_owners.hpp"
+#include "model_catalog.h"
 
 class JobCancellationMonitor {
     std::mutex mutex_;
@@ -416,14 +419,12 @@ bool execute_img_gen_job(ServerRuntime& runtime,
                          std::vector<std::string>& output_images,
                          json& output_info,
                          std::string& error_message) {
-    output_info                = json::array();
-    sd_img_gen_params_t params = job.img_gen.to_sd_img_gen_params_t();
-
+    output_info = json::array();
     SDImageVec results;
 
     {
         std::lock_guard<std::mutex> lock(*runtime.sd_ctx_mutex);
-        if (job.cancel_requested.load()) {
+        if (!prepare_native_job(runtime, job, error_message)) {
             return false;
         }
         JobProgressGuard progress(runtime.sd_ctx, job);
@@ -435,21 +436,11 @@ bool execute_img_gen_job(ServerRuntime& runtime,
         if (!generate_server_images(runtime.sd_ctx, job.img_gen, results, error_message) || job.cancel_requested.load()) {
             return false;
         }
-        if (!results.empty() && job.img_gen.adetailer_enabled && !runtime.default_gen_params->ad_model_path.empty()) {
-            callbacks.begin_detailing();
-            if (!apply_server_adetailer(runtime, job.img_gen, params, results)) {
-                error_message = "ADetailer failed";
-                return false;
-            }
-        }
     }
 
     const int num_results = results.count();
     if (job.cancel_requested.load() || num_results <= 0) {
-        std::lock_guard<std::mutex> lock(job.progress_mutex);
-        error_message = job.progress.stage == "error" && job.progress.detail == "INVALID_MOSS_TEXT_ENCODING"
-                            ? job.progress.detail
-                            : "generate_image returned no results";
+        error_message = "generate_image returned no results";
         return false;
     }
 
@@ -480,7 +471,7 @@ bool execute_img_gen_job(ServerRuntime& runtime,
             continue;
         }
         output_images.push_back(base64_encode(image_bytes));
-        output_info.push_back(json::parse(results.generation_info(i)));
+        output_info.push_back(results.generation_info(i));
         update_job_progress(job, "encoding", "image", -1, i + 1, num_results, "images");
     }
 
@@ -500,16 +491,15 @@ bool execute_vid_gen_job(ServerRuntime& runtime,
                          int& output_fps,
                          json& output_info,
                          std::string& error_message) {
-    sd_vid_gen_params_t params = job.vid_gen.to_sd_vid_gen_params_t();
     std::string str_params;
 
     SDImageVec results;
-    int num_results             = 0;
-    sd_audio_t* generated_audio = nullptr;
+    int num_results          = 0;
+    SDAudio* generated_audio = nullptr;
 
     {
         std::lock_guard<std::mutex> lock(*runtime.sd_ctx_mutex);
-        if (job.cancel_requested.load()) {
+        if (!prepare_native_job(runtime, job, error_message)) {
             return false;
         }
         auto params = job.vid_gen.to_video_opt();
@@ -529,13 +519,16 @@ bool execute_vid_gen_job(ServerRuntime& runtime,
             output_info = results.generation_info(0);
             if (job.vid_gen.gen_params.embed_image_metadata)
                 str_params = results.generation_info(0);
+        } else {
+            error_message = sd_get_last_error();
         }
     }
 
     num_results = results.count();
     if (job.cancel_requested.load() || num_results <= 0) {
         free_sd_audio(generated_audio);
-        error_message = "generate_video returned no results";
+        if (error_message.empty())
+            error_message = "generate_video returned no results";
         return false;
     }
 
@@ -929,7 +922,7 @@ void async_job_worker(ServerRuntime& runtime) {
         std::shared_ptr<AsyncGenerationJob> job;
         {
             std::unique_lock<std::mutex> lock(manager.mutex);
-            manager.cv.wait(lock, [&]() { return manager.stop || !manager.queue.empty(); });
+            wait_for_job(runtime, lock);
 
             if (manager.stop && manager.queue.empty()) {
                 break;
@@ -988,6 +981,7 @@ void async_job_worker(ServerRuntime& runtime) {
 
         {
             std::lock_guard<std::mutex> lock(manager.mutex);
+            manager.record_context_job_completion(*runtime.svr_params);
             auto it = manager.jobs.find(job->id);
             if (it == manager.jobs.end()) {
                 continue;

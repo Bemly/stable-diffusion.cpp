@@ -360,6 +360,13 @@ namespace sd {
         }
 
         sd::GraphCutLayerSplitAssignment assignment;
+        auto backend_limits = session_.backend_limits_;
+        backend_limits.resize(split_backends.size(), session_.max_backend_bytes_);
+        for (size_t i = 0; i < split_backends.size(); ++i) {
+            const auto context_limit = manager->context_vram_limit(split_backends[i]);
+            if (context_limit > 0)
+                backend_limits[i] = backend_limits[i] > 0 ? std::min(backend_limits[i], context_limit) : context_limit;
+        }
         auto canonicalize_param = [this](ggml_tensor* tensor) {
             return canonical_param_tensor(tensor);
         };
@@ -367,7 +374,7 @@ namespace sd {
                                                  gf,
                                                  plan,
                                                  split_backends,
-                                                 session_.backend_limits_,
+                                                 backend_limits,
                                                  session_.max_backend_bytes_,
                                                  session_.weight_assignments_,
                                                  canonicalize_param,
@@ -977,7 +984,13 @@ namespace sd {
     }
 
     ExecutionSession::ExecutionSession(ggml_backend_t backend, const std::shared_ptr<DeviceResidencyManager>& manager)
-        : backend_(backend), residency_manager_(manager), cache_(backend), cut_cache_(backend), workspace_(backend) {
+        : backend_(backend),
+          residency_manager_(manager),
+          cache_(backend),
+          cut_cache_(backend),
+          workspace_(backend),
+          segmented_compute_(manager && manager->segmented_compute_enabled()),
+          prefetch_enabled_(manager && manager->prefetch_enabled()) {
         GGML_ASSERT(backend_ != nullptr);
     }
 

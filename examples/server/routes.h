@@ -10,6 +10,7 @@ void register_media_view_endpoint(httplib::Server& svr, bool enabled, const std:
 void register_openai_api_endpoints(httplib::Server& svr, ServerRuntime& rt);
 void register_sdapi_endpoints(httplib::Server& svr, ServerRuntime& rt);
 void register_sdcpp_api_endpoints(httplib::Server& svr, ServerRuntime& rt);
+void register_dgl_endpoints(httplib::Server& svr, ServerRuntime& rt);
 void register_model_endpoints(httplib::Server& svr, ServerRuntime& rt);
 
 class RuntimeRoutes {
@@ -24,5 +25,4 @@ public:
 
     void get(const std::string& pattern, httplib::Server::Handler handler);
     void post(const std::string& pattern, httplib::Server::Handler handler);
-    void del(const std::string& pattern, httplib::Server::Handler handler);
 };

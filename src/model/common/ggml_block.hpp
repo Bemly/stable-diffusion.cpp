@@ -6,6 +6,7 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -105,10 +106,9 @@ protected:
         const bool is_int8_tensorwise = weight_storage != tensor_storage_map.end() && weight_storage->second.is_int8_tensorwise;
         auto weight_scale_storage     = tensor_storage_map.find(prefix + "weight_scale");
         if (weight_scale_storage != tensor_storage_map.end()) {
-            const int64_t scale_nelements = weight_scale_storage->second.nelements();
-            GGML_ASSERT(scale_nelements == 1 || scale_nelements == out_features);
-            params["weight_scale"] = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, scale_nelements);
-            has_weight_scale       = true;
+            const int64_t scale_nelements = weight_scale_elements(weight_scale_storage->second, out_features, prefix + "weight_scale");
+            params["weight_scale"]        = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, scale_nelements);
+            has_weight_scale              = true;
         }
         if (w4_convrot_kind == 2) {
             params["weight_codebook"]  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 16);
@@ -283,9 +283,8 @@ protected:
             GGML_ASSERT(wtype == GGML_TYPE_I8);
             auto scale_storage = tensor_storage_map.find(prefix + "weight_scale");
             GGML_ASSERT(scale_storage != tensor_storage_map.end());
-            const int64_t scale_nelements = scale_storage->second.nelements();
-            GGML_ASSERT(scale_nelements == 1 || scale_nelements == num_embeddings);
-            params["weight_scale"] = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, scale_nelements);
+            const int64_t scale_nelements = weight_scale_elements(scale_storage->second, num_embeddings, prefix + "weight_scale");
+            params["weight_scale"]        = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, scale_nelements);
             if (weight_storage->second.int8_convrot) {
                 int8_convrot_group_size = weight_storage->second.int8_convrot_group_size;
                 int remainder           = int8_convrot_group_size;
@@ -421,8 +420,9 @@ public:
     }
 
     ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
-        ggml_tensor* w = params["weight"];
-        ggml_tensor* b = nullptr;
+        const float scale = ctx->conv_scale > 0.f ? ctx->conv_scale : this->scale;
+        ggml_tensor* w    = params["weight"];
+        ggml_tensor* b    = nullptr;
         if (bias) {
             b = params["bias"];
         }
@@ -508,8 +508,9 @@ public:
     }
 
     ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
-        ggml_tensor* w = params["weight"];
-        ggml_tensor* b = nullptr;
+        const float scale = ctx->conv_scale > 0.f ? ctx->conv_scale : this->scale;
+        ggml_tensor* w    = params["weight"];
+        ggml_tensor* b    = nullptr;
         if (bias) {
             b = params["bias"];
         }

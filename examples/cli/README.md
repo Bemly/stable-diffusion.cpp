@@ -1,8 +1,16 @@
 # Usage
 
-For detailed command-line arguments, run:
+From the build directory, show the full list of command-line arguments:
 
-```bash
+**Windows (PowerShell)**
+
+```powershell
+.\bin\Release\sd-cli.exe -h
+```
+
+**Linux/macOS**
+
+```sh
 ./bin/sd-cli -h
 ```
 
@@ -100,33 +108,70 @@ to override individual modules.
 `--conv-direct on|off|auto` also defaults to `auto`, enabling direct convolution
 on backends with implicit GEMM implementations. Use `--conv-direct auto,vae=off`
 for module overrides; supported modules are `diffusion`, `vae`, and `controlnet`.
-See [Direct convolution](../../docs/backend.md#direct-convolution---conv-direct-onoffauto).
+See [Direct convolution](../../docs/guides/backend.md#direct-convolution---conv-direct-onoffauto).
 
 For direct image repair or automatic post-generation YOLOv8 detection followed by cropped inpainting, see
-[ADetailer](../../docs/adetailer.md).
+[ADetailer](../../docs/models/adetailer.md).
 
 Use repeatable `--image-preprocess` rules to select resizing, cropping, padding,
 and resampling separately for each image input. Add `canny=true` to any input
 rule for edge detection. See
-[Image preprocessing](../../docs/image_preprocessing.md) for input selectors,
+[Image preprocessing](../../docs/guides/image_preprocessing.md) for input selectors,
 input defaults, downstream model processing, mask alignment, and examples.
 
 Metadata mode inspects PNG, JPEG, WebP (including animated WebP), AVI, WebM, and Matroska
 container metadata without loading any model. Use `--image` for both images and videos:
 
-```bash
+**Windows (PowerShell)**
+
+```powershell
+.\bin\Release\sd-cli.exe -M metadata --image .\output.png
+.\bin\Release\sd-cli.exe `
+  -M metadata `
+  --image .\output.jpg `
+  --metadata-format json
+.\bin\Release\sd-cli.exe -M metadata --image .\output.webm
+.\bin\Release\sd-cli.exe `
+  -M metadata `
+  --image .\output.avi `
+  --metadata-format json
+.\bin\Release\sd-cli.exe `
+  -M metadata `
+  --image .\output.png `
+  --metadata-raw
+.\bin\Release\sd-cli.exe `
+  -M metadata `
+  --image .\output.png `
+  --metadata-all
+```
+
+**Linux/macOS**
+
+```sh
 ./bin/sd-cli -M metadata --image ./output.png
-./bin/sd-cli -M metadata --image ./output.jpg --metadata-format json
+./bin/sd-cli \
+  -M metadata \
+  --image ./output.jpg \
+  --metadata-format json
 ./bin/sd-cli -M metadata --image ./output.webm
-./bin/sd-cli -M metadata --image ./output.avi --metadata-format json
-./bin/sd-cli -M metadata --image ./output.png --metadata-raw
-./bin/sd-cli -M metadata --image ./output.png --metadata-all
+./bin/sd-cli \
+  -M metadata \
+  --image ./output.avi \
+  --metadata-format json
+./bin/sd-cli \
+  -M metadata \
+  --image ./output.png \
+  --metadata-raw
+./bin/sd-cli \
+  -M metadata \
+  --image ./output.png \
+  --metadata-all
 ```
 
 For completely black or white images or videos, NaNs, and the `--linear-scale` /
 `--attn-scale` workaround, see [Troubleshooting](../../docs/troubleshooting.md).
 
-Generation outputs embed the core [generation record](../../docs/generation_metadata.md).
+Generation outputs embed the core [generation record](../../docs/guides/generation_metadata.md).
 Images retain the native JSON and an additional WebUI-compatible infotext.
 `--disable-image-metadata` omits both from files.
 

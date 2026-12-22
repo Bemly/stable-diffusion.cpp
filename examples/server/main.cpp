@@ -260,8 +260,6 @@ static void parse_args(int argc,
         exit(ctx_params.print_devices() ? 0 : 1);
     }
 
-    const bool random_seed_requested = default_gen_params.seed < 0;
-
     if (!svr_params.resolve_and_validate() ||
         !ctx_params.resolve_and_validate(ctx_params.model_path.empty() && ctx_params.diffusion_model_path.empty() ? METADATA : IMG_GEN) ||
         !default_gen_params.resolve_and_validate(IMG_GEN,
@@ -269,10 +267,6 @@ static void parse_args(int argc,
                                                  ctx_params.hires_upscalers_dir)) {
         print_usage(argv[0], options_vec);
         exit(1);
-    }
-
-    if (random_seed_requested) {
-        default_gen_params.seed = -1;
     }
 }
 
@@ -290,10 +284,6 @@ int main(int argc, const char** argv) {
     SDContextParams ctx_params;
     // Preserve the CLI default while disabling cwd scans for sd-server.
     ctx_params.lora_model_dir.clear();
-    // Warm server: keep prompt embeddings, drop TE weights after a miss encodes them.
-    // --conditioning-cache-size overrides the size; --keep-te keeps the weights resident.
-    ctx_params.conditioning_cache_size = 16;
-    ctx_params.release_te_after_encode = true;
     SDGenerationParams default_gen_params;
 
     parse_args(argc, argv, svr_params, ctx_params, default_gen_params);
@@ -305,16 +295,22 @@ int main(int argc, const char** argv) {
     LOG_DEBUG("%s", ctx_params.to_string().c_str());
     LOG_DEBUG("%s", default_gen_params.to_string().c_str());
 
-    sd_ctx_params_t sd_ctx_params = ctx_params.to_sd_ctx_params_t();
-    ServerModels models;
-    if (!ctx_params.model_path.empty() || !ctx_params.diffusion_model_path.empty()) {
-        const auto started = std::chrono::steady_clock::now();
-        models.context.reset(new_sd_ctx(&sd_ctx_params));
-        models.status["load_elapsed_seconds"] = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    if (!ctx_params.register_rpc_devices()) {
+        return 1;
     }
+    ctx_params.rpc_servers.reset();
 
-    if ((!ctx_params.model_path.empty() || !ctx_params.diffusion_model_path.empty()) && !models.context) {
-        LOG_ERROR("new_sd_ctx_t failed");
+    SDOptPtr sd_ctx_params = ctx_params.to_context_opt();
+    ServerModels models;
+    models.context.reset(create_sd_context(sd_ctx_params));
+    if (!models.context) {
+        LOG_ERROR("sd_ctx_create failed: %s", sd_get_last_error());
+        return 1;
+    }
+    try {
+        configure_server_file_access(models, svr_params, ctx_params);
+    } catch (const std::exception& error) {
+        LOG_ERROR("Context setup failed: %s", error.what());
         return 1;
     }
 
@@ -379,6 +375,7 @@ int main(int argc, const char** argv) {
     register_openai_api_endpoints(svr, runtime);
     register_sdapi_endpoints(svr, runtime);
     register_sdcpp_api_endpoints(svr, runtime);
+    register_dgl_endpoints(svr, runtime);
     register_model_endpoints(svr, runtime);
 
     const bool unix_socket      = is_unix_socket_path(svr_params.listen_ip);

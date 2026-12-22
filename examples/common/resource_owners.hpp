@@ -4,11 +4,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
+#include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
-#include "generation_metadata.h"
+#include <optional>
+#include "log.h"
 #include "stable-diffusion.h"
 
 struct SDImage {
@@ -136,24 +140,169 @@ struct FileCloser {
 struct SDCtxDeleter {
     void operator()(sd_ctx_t* ctx) const {
         if (ctx != nullptr) {
-            free_sd_ctx(ctx);
+            sd_ctx_free(ctx);
         }
     }
 };
 
 struct UpscalerCtxDeleter {
-    void operator()(upscaler_ctx_t* ctx) const {
+    void operator()(sd_upscaler_t* ctx) const {
         if (ctx != nullptr) {
-            free_upscaler_ctx(ctx);
+            sd_upscaler_free(ctx);
         }
     }
 };
 
-struct ADetailerCtxDeleter {
-    void operator()(adetailer_ctx_t* ctx) const {
-        if (ctx != nullptr) {
-            free_adetailer_ctx(ctx);
+template <typename T>
+using FreeUniquePtr = std::unique_ptr<T, FreeDeleter>;
+
+using FilePtr        = std::unique_ptr<FILE, FileCloser>;
+using SDCtxPtr       = std::unique_ptr<sd_ctx_t, SDCtxDeleter>;
+using UpscalerCtxPtr = std::unique_ptr<sd_upscaler_t, UpscalerCtxDeleter>;
+
+struct SDOptDeleter {
+    void operator()(sd_opt_t* opt) const { sd_opt_free(opt); }
+};
+struct SDResultDeleter {
+    void operator()(sd_result_t* result) const { sd_result_free(result); }
+};
+using SDOptPtr    = std::unique_ptr<sd_opt_t, SDOptDeleter>;
+using SDResultPtr = std::unique_ptr<sd_result_t, SDResultDeleter>;
+
+class SDOptBuilder {
+    SDOptPtr opt;
+    sd_status_t status;
+
+public:
+    explicit SDOptBuilder(sd_opt_t* value)
+        : opt(value), status(value ? SD_STATUS_OK : SD_STATUS_OUT_OF_MEMORY) {}
+    SDOptPtr finish() { return status == SD_STATUS_OK ? std::move(opt) : SDOptPtr{}; }
+    void unset(const char* key) {
+        if (status == SD_STATUS_OK)
+            status = sd_opt_unset(opt.get(), key);
+    }
+    void set_floats(const char* key, const std::optional<std::vector<float>>& value) {
+        if (value)
+            set_floats(key, value->data(), value->size());
+    }
+    void set_bool(const char* key, const std::optional<bool>& value) {
+        if (value)
+            set_bool(key, *value);
+    }
+    template <typename T>
+    void set_int(const char* key, const std::optional<T>& value) {
+        if (value)
+            set_int(key, *value);
+    }
+    template <typename T>
+    void set_float(const char* key, const std::optional<T>& value) {
+        if (value)
+            set_float(key, *value);
+    }
+    void set_string(const char* key, const std::optional<std::string>& value) {
+        if (value)
+            set_string(key, *value);
+    }
+    void set_bool(const char* key, bool value) {
+        if (status == SD_STATUS_OK)
+            status = sd_opt_set_bool(opt.get(), key, value);
+    }
+    void set_int(const char* key, int64_t value) {
+        if (status == SD_STATUS_OK)
+            status = sd_opt_set_int(opt.get(), key, value);
+    }
+    void set_float(const char* key, double value) {
+        if (status == SD_STATUS_OK)
+            status = sd_opt_set_float(opt.get(), key, value);
+    }
+    void set_string(const char* key, const std::string& value) {
+        if (status == SD_STATUS_OK)
+            status = sd_opt_set_string(opt.get(), key, value.c_str());
+    }
+    void set_string(const char* key, const char* value) {
+        if (value && status == SD_STATUS_OK)
+            status = sd_opt_set_string(opt.get(), key, value);
+    }
+    void set_image(const char* key, const SDImage& value) {
+        if (!value.data || status != SD_STATUS_OK)
+            return;
+        auto tensor = image_tensor(value);
+        if (!tensor) {
+            status = SD_STATUS_INVALID_ARGUMENT;
+            return;
         }
+        status = sd_opt_set_tensor(opt.get(), key, tensor.get());
+    }
+    void set_images(const char* key, const SDImage* value, size_t count) {
+        if (status != SD_STATUS_OK)
+            return;
+        std::vector<SDTensorPtr> storage;
+        std::vector<const sd_tensor_t*> tensors;
+        storage.reserve(count);
+        tensors.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            storage.push_back(image_tensor(value[i]));
+            if (!storage.back()) {
+                status = SD_STATUS_INVALID_ARGUMENT;
+                return;
+            }
+            tensors.push_back(storage.back().get());
+        }
+        status = sd_opt_set_tensors(opt.get(), key, tensors.data(), count);
+    }
+    void set_frames(const char* key, const SDImage* value, size_t count) {
+        if (!count || status != SD_STATUS_OK)
+            return;
+        auto tensor = frames_tensor(value, count);
+        if (!tensor) {
+            status = SD_STATUS_INVALID_ARGUMENT;
+            return;
+        }
+        status = sd_opt_set_tensor(opt.get(), key, tensor.get());
+    }
+    void set_floats(const char* key, const float* value, size_t count) {
+        if (status == SD_STATUS_OK)
+            status = sd_opt_set_floats(opt.get(), key, value, count);
+    }
+    void set_ints(const char* key, const int32_t* value, size_t count) {
+        if (status == SD_STATUS_OK)
+            status = sd_opt_set_ints(opt.get(), key, value, count);
+    }
+    void set_loras(const char* key, const sd_lora_t* value, size_t count) {
+        if (status == SD_STATUS_OK)
+            status = sd_opt_set_loras(opt.get(), key, value, count);
+    }
+    void set_embeddings(const char* key, const sd_embedding_t* value, size_t count) {
+        if (status == SD_STATUS_OK)
+            status = sd_opt_set_embeddings(opt.get(), key, value, count);
+    }
+    void set_audios(const char* key, const SDAudio* value, size_t count) {
+        if (status != SD_STATUS_OK)
+            return;
+        std::vector<SDTensorPtr> storage;
+        std::vector<sd_audio_t> audios;
+        storage.reserve(count);
+        audios.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            storage.push_back(audio_tensor(value[i]));
+            audios.push_back({value[i].sample_rate, storage.back().get()});
+        }
+        status = sd_opt_set_audios(opt.get(), key, audios.data(), count);
+    }
+    void set_videos(const char* key, const SDReferenceVideo* value, size_t count) {
+        if (status != SD_STATUS_OK)
+            return;
+        std::vector<SDTensorPtr> storage;
+        std::vector<sd_video_t> videos;
+        storage.reserve(count * 2);
+        videos.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            storage.push_back(frames_tensor(value[i].frames, value[i].frame_count));
+            const auto* frames = storage.back().get();
+            storage.push_back(audio_tensor(value[i].audio));
+            videos.push_back({frames, value[i].fps, {value[i].audio.sample_rate, storage.back().get()}});
+        }
+        status = sd_opt_set_videos(opt.get(), key, videos.data(), count);
     }
 };
 
@@ -209,7 +358,7 @@ static inline SDImage take_result_image(sd_result_t* result, size_t index) {
 
 class SDImageOwner {
 private:
-    static sd_image_t copy_image(const sd_image_t& image) {
+    static SDImage copy_image(const SDImage& image) {
         if (image.data == nullptr) {
             return {image.width, image.height, image.channel, nullptr};
         }
@@ -224,11 +373,12 @@ private:
         return {image.width, image.height, image.channel, raw_copy};
     }
 
-    sd_image_t image_ = {0, 0, 0, nullptr};
+    SDImage image_ = {0, 0, 0, nullptr};
+    SDTensorPtr public_tensor_;
 
 public:
     SDImageOwner() = default;
-    explicit SDImageOwner(sd_image_t image)
+    explicit SDImageOwner(SDImage image)
         : image_(image) {
     }
 
@@ -259,9 +409,14 @@ public:
         reset();
     }
 
-    sd_image_t* put() {
+    const sd_tensor_t* tensor() {
+        public_tensor_ = image_tensor(image_);
+        return public_tensor_.get();
+    }
+
+    SDImage* put() {
         if (image_.data != nullptr) {
-            free(image_.data);
+            sd_image_free(&image_);
             image_.data = nullptr;
         }
         image_.width   = 0;
@@ -270,23 +425,23 @@ public:
         return &image_;
     }
 
-    sd_image_t& get() {
+    SDImage& get() {
         return image_;
     }
 
-    const sd_image_t& get() const {
+    const SDImage& get() const {
         return image_;
     }
 
-    sd_image_t release() {
-        sd_image_t image = image_;
-        image_           = {0, 0, 0, nullptr};
+    SDImage release() {
+        SDImage image = image_;
+        image_        = {0, 0, 0, nullptr};
         return image;
     }
 
-    void reset(sd_image_t image = {0, 0, 0, nullptr}) {
+    void reset(SDImage image = {0, 0, 0, nullptr}) {
         if (image_.data != nullptr) {
-            free(image_.data);
+            sd_image_free(&image_);
         }
         image_ = image;
     }
@@ -311,7 +466,7 @@ public:
         return samples_.empty();
     }
 
-    sd_audio_t get() {
+    SDAudio get() {
         return {sample_rate_,
                 channels_,
                 channels_ == 0 ? 0 : static_cast<uint64_t>(samples_.size() / channels_),
@@ -325,7 +480,7 @@ public:
 
 class SDImageVec {
 private:
-    std::vector<sd_image_t> images_;
+    std::vector<SDImage> images_;
     std::vector<std::string> generation_infos_;
     SDResultPtr video_result_;
 
@@ -353,7 +508,7 @@ public:
         clear();
     }
 
-    void push_back(sd_image_t image) {
+    void push_back(SDImage image) {
         images_.push_back(image);
     }
 
@@ -370,21 +525,24 @@ public:
         return index < generation_infos_.size() ? generation_infos_[index] : empty;
     }
 
-    void append_generation_info(size_t index, const std::string& info, const std::string& lora_model_dir = {}) {
+    void set_generation_info(size_t index, const std::string& source) {
         generation_infos_.resize(images_.size());
-        generation_infos_.at(index) = merge_generation_info(generation_infos_.at(index), generation_info_with_relative_lora_paths(info, lora_model_dir));
+        generation_infos_.at(index) = source;
     }
 
-    void adopt(sd_image_generation_result_t* result, const std::string& lora_model_dir = {}) {
+    void adopt(sd_result_t* result) {
         clear();
+        SDResultPtr owner(result);
         if (!result)
             return;
-        for (int i = 0; i < result->count; ++i) {
-            images_.push_back(result->items[i].image);
-            result->items[i].image = {};
-            generation_infos_.push_back(generation_info_with_relative_lora_paths(result->items[i].generation_info, lora_model_dir));
+        const size_t count = sd_result_get_image_count(result);
+        images_.reserve(count);
+        generation_infos_.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            const auto* source = sd_result_get_generation_info(result, i);
+            generation_infos_.emplace_back(source ? source : "");
+            images_.push_back(take_result_image(result, i));
         }
-        free_sd_image_generation_result(result);
     }
 
     void adopt_video(sd_result_t* result) {
@@ -413,7 +571,7 @@ public:
         video_result_.reset();
     }
 
-    void adopt(sd_image_t* images, int count) {
+    void adopt(SDImage* images, int count) {
         clear();
         if (images == nullptr || count <= 0) {
             free(images);
@@ -443,33 +601,33 @@ public:
         return !images_.empty();
     }
 
-    sd_image_t* data() {
+    SDImage* data() {
         return images_.data();
     }
 
-    const sd_image_t* data() const {
+    const SDImage* data() const {
         return images_.data();
     }
 
-    sd_image_t& operator[](size_t index) {
+    SDImage& operator[](size_t index) {
         return images_[index];
     }
 
-    const sd_image_t& operator[](size_t index) const {
+    const SDImage& operator[](size_t index) const {
         return images_[index];
     }
 
-    std::vector<sd_image_t>& raw() {
+    std::vector<SDImage>& raw() {
         return images_;
     }
 
-    const std::vector<sd_image_t>& raw() const {
+    const std::vector<SDImage>& raw() const {
         return images_;
     }
 
     void clear() {
-        for (sd_image_t& image : images_) {
-            free(image.data);
+        for (SDImage& image : images_) {
+            sd_image_free(&image);
             image.data = nullptr;
         }
         images_.clear();
