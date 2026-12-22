@@ -127,6 +127,7 @@
 #define FC_MUL_MV_MMA                  2300
 #define FC_TOP_K_MASK                  2400
 #define FC_GROUP_NORM                  2500
+#define FC_FLASH_ATTN_EXT_AMD          2600
 
 // op-specific constants
 #define OP_FLASH_ATTN_EXT_NQPSG 8
@@ -531,6 +532,26 @@ typedef struct {
     int16_t  r2;
     int16_t  r3;
 } ggml_metal_kargs_mul_mm;
+
+// tiled mul_mat for devices without simdgroup_matrix (see kernels/mul_mm_amd.metal)
+typedef struct {
+    int32_t  ne00; // K
+    int32_t  ne01; // M
+    int32_t  ne11; // N
+    int32_t  ne12;
+    int32_t  ne13;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb13;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+    int32_t  r2;
+    int32_t  r3;
+} ggml_metal_kargs_mul_mm_amd;
 
 typedef struct {
     int32_t  ne00;
@@ -1448,5 +1469,45 @@ typedef struct {
 typedef struct {
     int64_t ne;
 } ggml_metal_kargs_silu_back;
+
+// FA-RDNA2 self-written kernels (decode vec + prefill tile share args).
+// Covers F16 KV, dk==dv in {64,128,256}, no sinks/bias/softcap (host gated).
+typedef struct {
+    int32_t  ne01;        // nq
+    int32_t  ne02;        // n_head
+    int32_t  ne03;        // n_batch
+    uint64_t nb01;        // Q strides
+    uint64_t nb02;
+    uint64_t nb03;
+    int32_t  ne11;        // n_kv
+    int32_t  ne_12_2;     // n_head_kv (K and V share shape)
+    int32_t  ne_12_3;
+    uint64_t nb11;        // K strides
+    uint64_t nb12;
+    uint64_t nb13;
+    uint64_t nb21;        // V strides
+    uint64_t nb22;
+    uint64_t nb23;
+    int32_t  ne31;        // mask dims
+    int32_t  ne32;
+    int32_t  ne33;
+    uint64_t nb31;        // mask strides
+    uint64_t nb32;
+    uint64_t nb33;
+    int32_t  split;       // vec: kv split count
+    int32_t  chunk;       // vec: kv tokens per split (NBC aligned)
+    float    scale;       // attention scale
+    uint64_t nbq_d;       // dst strides by role (dst is [DV,H,N,B], Q is [DK,N,H,B])
+    uint64_t nbh_d;       // nbq_d = dst nb[2], nbh_d = dst nb[1], nbb_d = dst nb[3]
+    uint64_t nbb_d;
+} ggml_metal_kargs_flash_attn_ext_amd;
+
+typedef struct {
+    int32_t  ne02;        // n_head
+    int32_t  ne03;        // n_batch
+    uint64_t nb02;        // dst head stride (dst nb[1])
+    uint64_t nb03;        // dst batch stride (dst nb[3])
+    int32_t  split;
+} ggml_metal_kargs_flash_attn_ext_amd_reduce;
 
 #endif // GGML_METAL_IMPL

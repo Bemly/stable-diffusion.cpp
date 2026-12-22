@@ -139,7 +139,12 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
 
         res->d_queue = dispatch_queue_create("ggml-metal", DISPATCH_QUEUE_CONCURRENT);
 
-        res->use_concurrency = getenv("GGML_METAL_CONCURRENCY_DISABLE") == nil;
+        // Barrier elision between non-overlapping ops is unsafe here: the range check keys
+        // unallocated tensors by pointer, so tensors that end up aliasing the same buffer are
+        // treated as disjoint and race. On the AMD RDNA2 backend this makes large DiT graphs
+        // (e.g. MOSS-Image) nondeterministic, and serialized encoding measured no slower.
+        res->use_concurrency = getenv("GGML_METAL_CONCURRENCY_ENABLE") != nil &&
+                               getenv("GGML_METAL_CONCURRENCY_DISABLE") == nil;
 
         {
             const char * val = getenv("GGML_METAL_GRAPH_DEBUG");
@@ -756,6 +761,13 @@ ggml_metal_event_t ggml_metal_get_ev_cpy(ggml_metal_t ctx) {
 }
 
 void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
+    // explicit override for benchmarking the encoder split
+    const char * ncb_env = getenv("GGML_METAL_NCB");
+    if (ncb_env) {
+        const int v = atoi(ncb_env);
+        if (v > 0) { n_cb = v; }
+    }
+
     // when fusion stats are collected the graph must be encoded by a single thread so the
     // counters are race-free; override whatever the caller requested
     if (ggml_metal_fusion_info_stats(ctx->finfo)) {

@@ -184,7 +184,7 @@ struct SDContextParams {
     // --attn-type and its aliases append to this spec in command-line order; later defaults
     // and module assignments override earlier ones.
     std::optional<std::string> attn_type;
-    std::optional<std::string> conv_direct_mode;
+    std::optional<std::string> conv_direct_mode = "on";  // TOSH-PORT: fork default
     std::optional<std::string> linear_type;
     std::optional<bool> diffusion_conv_direct;
     std::optional<bool> vae_conv_direct;

@@ -47,6 +47,7 @@ set(METALLIB_KERNEL_SOURCES
     kernels/fa_q8_0.metal
     kernels/fa_tensor.metal
     kernels/fa_vec_f16.metal
+    kernels/fa_amd.metal
     kernels/fa_vec_f32.metal
     kernels/fa_vec_q4_0.metal
     kernels/fa_vec_q4_1.metal
@@ -56,6 +57,7 @@ set(METALLIB_KERNEL_SOURCES
     kernels/mul_mv.metal
     kernels/mul_mv_mma.metal
     kernels/mul_mm.metal
+    kernels/mul_mm_amd.metal
     kernels/quantize.metal
     kernels/softmax.metal
     kernels/norm.metal

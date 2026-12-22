@@ -1,4 +1,5 @@
 #import "ggml-metal-device.h"
+#import "ggml-metal-ops.h"
 #import "ggml-metal-fusion.h"
 
 #import "ggml-impl.h"
@@ -110,6 +111,7 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
 //   X(suffix, name): name is both the kernels/<name>.metal basename and the
 //   ggml_metallib_<name>_{start,end} embed-symbol stem.
 #define GGML_METAL_LIBS \
+    X(FA_AMD,          fa_amd)         \
     X(FA_AUX,          fa_aux)         \
     X(FA_F16,          fa_f16)         \
     X(FA_F32,          fa_f32)         \
@@ -129,6 +131,7 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
     X(MUL_MV,          mul_mv)         \
     X(MUL_MV_MMA,      mul_mv_mma)     \
     X(MUL_MM,          mul_mm)         \
+    X(MUL_MM_AMD,      mul_mm_amd)     \
     X(QUANTIZE,        quantize)       \
     X(SOFTMAX,         softmax)        \
     X(NORM,            norm)           \
@@ -1136,6 +1139,12 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                 dev->props.has_simdgroup_reduction |= [dev->mtl_device supportsFamily:MTLGPUFamilyMetal3_GGML];
 
                 dev->props.has_simdgroup_mm = [dev->mtl_device supportsFamily:MTLGPUFamilyApple7];
+
+                // AMD RDNA/GCN have no simdgroup_matrix, so kernel_mul_mm falls back to
+                // kernel_mul_mv there and re-reads the weights for every few columns. The
+                // manual register-tiled path in the same kernel replaces that.
+                dev->props.use_mm_manual = !dev->props.has_simdgroup_mm &&
+                                           getenv("GGML_METAL_MM_MANUAL_DISABLE") == NULL;
                 dev->props.has_unified_memory = dev->mtl_device.hasUnifiedMemory;
 
                 dev->props.has_bfloat  = [dev->mtl_device supportsFamily:MTLGPUFamilyMetal3_GGML];
@@ -1827,6 +1836,13 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 default:
                     return false;
             }
+            // FA-RDNA2: self-written kernels take over on AMD dGPUs without
+            // simdgroup_mm (GGML_METAL_FA_AMD=0 opts out); the gate rechecks shapes.
+            if (!has_simdgroup_mm) {
+                if (ggml_metal_op_flash_attn_ext_amd_supported(op)) {
+                    return true;
+                }
+            }
             return has_simdgroup_mm; // TODO: over-restricted for vec-kernels
         case GGML_OP_LIGHTNING_INDEXER:
             if (op->src[0]->ne[0] != OP_LIGHTNING_INDEXER_DK) {
@@ -1922,7 +1938,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             }
             return ggml_metal_supports_mul_mat_op(
                     has_simdgroup_reduction, op, true,
-                    ggml_metal_op_mul_mat_use_mm(op, has_simdgroup_mm));
+                    ggml_metal_op_mul_mat_use_mm(op, has_simdgroup_mm || dev->props.use_mm_manual));
         case GGML_OP_MUL_MAT_ID:
             if (!ggml_metal_supports_mul_mat_src1_prec(op, dev->props.has_tensor)) {
                 return false;
@@ -2407,6 +2423,15 @@ void ggml_metal_buffer_set_tensor(ggml_metal_buffer_t buf, struct ggml_tensor * 
                                                               options:MTLResourceStorageModeShared
                                                           deallocator:nil];
 
+        // newBufferWithBytesNoCopy needs a page-aligned host pointer and returns nil
+        // otherwise. Fall back to a regular shared buffer with an explicit copy.
+        if (buf_src == nil) {
+            buf_src = [buf->dev->mtl_device newBufferWithLength:size options:MTLResourceStorageModeShared];
+            if (buf_src != nil) {
+                memcpy([buf_src contents], data_ptr, size);
+            }
+        }
+
         GGML_ASSERT(buf_src);
 
         // dst
@@ -2466,6 +2491,13 @@ void ggml_metal_buffer_get_tensor(ggml_metal_buffer_t buf, const struct ggml_ten
                                                               options:MTLResourceStorageModeShared
                                                           deallocator:nil];
 
+        // newBufferWithBytesNoCopy needs a page-aligned host pointer and returns nil
+        // otherwise. Fall back to a plain shared buffer and copy out after the blit.
+        const bool buf_dst_nocopy = buf_dst != nil;
+        if (buf_dst == nil) {
+            buf_dst = [buf->dev->mtl_device newBufferWithLength:size options:MTLResourceStorageModeShared];
+        }
+
         GGML_ASSERT(buf_dst);
 
         id<MTLCommandBuffer> cmd_buf = [buf->dev->mtl_queue commandBufferWithUnretainedReferences];
@@ -2484,6 +2516,10 @@ void ggml_metal_buffer_get_tensor(ggml_metal_buffer_t buf, const struct ggml_ten
 
         [cmd_buf commit];
         [cmd_buf waitUntilCompleted];
+
+        if (!buf_dst_nocopy) {
+            memcpy(data, [buf_dst contents], size);
+        }
 
         [buf_dst release];
     }
