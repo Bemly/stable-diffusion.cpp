@@ -1,4 +1,5 @@
 #include "runtime/tiling.h"
+#include "runtime/tile_axis.h"
 
 #include <algorithm>
 #include <chrono>
@@ -11,16 +12,10 @@
 #include "core/util.h"
 #include "ggml.h"
 
-struct TileSpan {
-    int offset;
-    int overlap_before;
-    int overlap_after;
-};
-
-static std::vector<TileSpan> sd_tiling_plan_axis(int dimension,
-                                                 int tile_size,
-                                                 float target_overlap,
-                                                 bool circular) {
+std::vector<TileSpan> sd_tiling_plan_axis(int dimension,
+                                          int tile_size,
+                                          float target_overlap,
+                                          bool circular) {
     if (tile_size >= dimension) {
         return {{0, 0, 0}};
     }
@@ -69,17 +64,22 @@ static sd::Tensor<float> sd_tensor_split_2d(const sd::Tensor<float>& input, int 
     output_shape[0]                   = width;
     output_shape[1]                   = height;
     sd::Tensor<float> output(std::move(output_shape));
-    int64_t input_width  = input.shape()[0];
-    int64_t input_height = input.shape()[1];
-    int64_t input_plane  = sd_tensor_plane_size(input);
-    int64_t output_plane = sd_tensor_plane_size(output);
-    int64_t plane_count  = input.numel() / input_plane;
-    for (int iy = 0; iy < height; iy++) {
-        for (int ix = 0; ix < width; ix++) {
-            int64_t src_xy = (ix + x) % input_width + input_width * ((iy + y) % input_height);
-            int64_t dst_xy = ix + width * iy;
-            for (int64_t plane = 0; plane < plane_count; ++plane) {
-                output[plane * output_plane + dst_xy] = input[plane * input_plane + src_xy];
+    int64_t input_width       = input.shape()[0];
+    int64_t input_height      = input.shape()[1];
+    int64_t input_plane       = sd_tensor_plane_size(input);
+    int64_t output_plane      = sd_tensor_plane_size(output);
+    int64_t plane_count       = input.numel() / input_plane;
+    const int64_t first_width = std::min<int64_t>(width, input_width - x);
+    const int64_t wrap_width  = width - first_width;
+    for (int64_t plane = 0; plane < plane_count; ++plane) {
+        const auto* src_plane = input.data() + plane * input_plane;
+        auto* dst_plane       = output.data() + plane * output_plane;
+        for (int iy = 0; iy < height; ++iy) {
+            const auto* src_row = src_plane + ((iy + y) % input_height) * input_width;
+            auto* dst_row       = dst_plane + static_cast<int64_t>(iy) * width;
+            std::copy_n(src_row + x, first_width, dst_row);
+            if (wrap_width > 0) {
+                std::copy_n(src_row, wrap_width, dst_row + first_width);
             }
         }
     }
@@ -111,32 +111,34 @@ static void sd_tensor_merge_2d(const sd::Tensor<float>& input,
     GGML_ASSERT(overlap_left >= 0 && overlap_right >= 0);
     GGML_ASSERT(overlap_top >= 0 && overlap_bottom >= 0);
 
-    auto smootherstep_f32 = [](const float x) -> float {
-        return x * x * x * (x * (6.0f * x - 15.0f) + 10.0f);
-    };
-    for (int64_t plane = 0; plane < plane_count; ++plane) {
-        for (int iy = 0; iy < in_height; ++iy) {
-            float y_f = 1.0f;
-            if (iy < overlap_top) {
-                y_f = static_cast<float>(iy) / overlap_top;
-            }
-            if (iy >= in_height - overlap_bottom) {
-                y_f = static_cast<float>(in_height - iy) / overlap_bottom;
-            }
-            const float y_weight = smootherstep_f32(std::clamp(y_f, 0.0f, 1.0f));
-            for (int ix = 0; ix < in_width; ++ix) {
-                float x_f = 1.0f;
-                if (ix < overlap_left) {
-                    x_f = static_cast<float>(ix) / overlap_left;
-                }
-                if (ix >= in_width - overlap_right) {
-                    x_f = static_cast<float>(in_width - ix) / overlap_right;
-                }
-                float x_weight = smootherstep_f32(std::clamp(x_f, 0.0f, 1.0f));
-                (*output)[plane * out_size + out_width * ((y + iy) % out_height) + ((x + ix) % out_width)] += x_weight * y_weight * input[plane * in_size + in_width * iy + ix];
-            }
+    auto axis_weights = [](int64_t size, int before, int after) {
+        std::vector<float> weights(size, 1.0f);
+        for (int64_t i = 0; i < size; ++i) {
+            weights[i] = sd_tile_weight(static_cast<int>(i), static_cast<int>(size), before, after);
         }
-    }
+        return weights;
+    };
+    const auto x_weights      = axis_weights(in_width, overlap_left, overlap_right);
+    const auto y_weights      = axis_weights(in_height, overlap_top, overlap_bottom);
+    const int64_t first_width = std::min(in_width, out_width - x);
+    const int64_t wrap_width  = in_width - first_width;
+    sd::tensor_for_each(
+        plane_count, [&](int64_t plane) {
+            const auto* src_plane = input.data() + plane * in_size;
+            auto* dst_plane       = output->data() + plane * out_size;
+            for (int64_t iy = 0; iy < in_height; ++iy) {
+                const auto* src_row = src_plane + iy * in_width;
+                auto* dst_row       = dst_plane + (y + iy) % out_height * out_width;
+                const float yw      = y_weights[iy];
+                for (int64_t ix = 0; ix < first_width; ++ix) {
+                    dst_row[x + ix] += x_weights[ix] * yw * src_row[ix];
+                }
+                for (int64_t ix = 0; ix < wrap_width; ++ix) {
+                    dst_row[ix] += x_weights[first_width + ix] * yw * src_row[first_width + ix];
+                }
+            }
+        },
+        4);
 }
 
 sd::Tensor<float> process_tiles_2d(const sd::Tensor<float>& input,
@@ -180,7 +182,7 @@ sd::Tensor<float> process_tiles_2d(const sd::Tensor<float>& input,
     if (!silent) {
         LOG_VERBOSE("num tiles : %d, %d ", static_cast<int>(tiles_x.size()), static_cast<int>(tiles_y.size()));
         LOG_VERBOSE("processing %i tiles", num_tiles);
-        pretty_progress(0, num_tiles, 0.0f);
+        report_tile_progress(0, num_tiles, 0.0f);
     }
     for (const auto& y : tiles_y) {
         for (const auto& x : tiles_x) {
@@ -203,7 +205,7 @@ sd::Tensor<float> process_tiles_2d(const sd::Tensor<float>& input,
                                y.overlap_before * scale_out, y.overlap_after * scale_out);
             ++tile_count;
             if (!silent) {
-                pretty_progress(tile_count, num_tiles, (ggml_time_ms() - t1) / 1000.0f);
+                report_tile_progress(tile_count, num_tiles, (ggml_time_ms() - t1) / 1000.0f);
             }
             if (const char* value = getenv("TOSH_VAE_TILE_YIELD_MS")) {
                 const long delay_ms = std::clamp(strtol(value, nullptr, 10), 0L, 1000L);

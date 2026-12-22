@@ -2,7 +2,11 @@ build*/
 cmake-build-*/
 test/
 tests/
+/dgl/*
+!/dgl/.gitkeep
 logs/
+input/
+output/
 .vscode/
 .idea/
 .cache/
@@ -16,10 +20,11 @@ logs/
 *.exe
 *.gguf
 output*.png
-models*
+/models*
 *.log
 preview.png
 .claude/
 CLAUDE.local.md
 .agents/
+/AGENTS.local.md
 .codex/

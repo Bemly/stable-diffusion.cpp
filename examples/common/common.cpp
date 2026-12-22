@@ -520,7 +520,7 @@ ArgOptions SDContextParams::get_options() {
          &motion_module_path},
         {"",
          "--embd-dir",
-         "embeddings directory",
+         "textual inversion embeddings directory (SD 1.x/2.x/SDXL only, see docs/embeddings.md)",
          0,
          &embedding_dir},
         {"",
@@ -535,7 +535,7 @@ ArgOptions SDContextParams::get_options() {
          &hires_upscalers_dir},
         {"",
          "--tensor-type-rules",
-         "weight type per tensor pattern (example: \"^vae\\.=f16,model\\.=q8_0\")",
+         "weight type per tensor pattern (example: \"^text_encoders\\.=q8_0,^model\\.=q4_K\")",
          (int)',',
          &tensor_type_rules},
         {"",
@@ -573,7 +573,8 @@ ArgOptions SDContextParams::get_options() {
         {"",
          "--split-mode",
          "weight distribution for modules assigned multiple devices (--backend \"diffusion=cuda0&cuda1\"): "
-         "layer (whole transformer blocks per device, default) or row (matmul rows split across devices, CUDA only). "
+         "layer (whole transformer blocks per device, default) or row (matmul rows split across devices). "
+         "Row requires GGML split-buffer support. With bundled or current upstream GGML, CUDA falls back to layer. "
          "Accepts a single mode or per-module assignments, e.g. row or diffusion=row,te=layer",
          (int)',',
          &split_mode},
@@ -584,9 +585,14 @@ ArgOptions SDContextParams::get_options() {
          &rpc_servers},
         {"",
          "--max-vram",
-         "optional per-device budget in GiB for managed weights and runner buffers during automatic graph-cut execution. Accepts a single value or assignments by backend/device, e.g. 6 or cuda0=6,vulkan0=4. 0 uses live free VRAM without an explicit budget; a negative value reserves that much free VRAM",
+         "optional per-device budget in GiB for managed weights, runner buffers, and idle backend buffers. Accepts a single value or assignments by backend/device, e.g. 6 or cuda0=6,vulkan0=4. 0 uses live free VRAM without an explicit budget; a negative value reserves that much free VRAM",
          0,
          &max_vram},
+        {"",
+         "--max-ram",
+         "optional host memory budget in GiB for managed weight buffers. 0 disables the explicit limit",
+         0,
+         &max_ram},
     };
 
     options.int_options = {
@@ -608,7 +614,7 @@ ArgOptions SDContextParams::get_options() {
          true, &list_devices},
         {"",
          "--disable-prefetch",
-         "disable asynchronous next-segment weight prefetch (defaults to false)",
+         "disable asynchronous weight prefetch (defaults to false)",
          true, &disable_prefetch},
         {"",
          "--disable-segmented-compute",
@@ -616,7 +622,7 @@ ArgOptions SDContextParams::get_options() {
          true, &disable_segmented_compute},
         {"",
          "--eager-load",
-         "load all params into the params backend at model-load time instead of lazily on first use (defaults to false)",
+         "read weights at model load as capacity allows; sd-server loads the startup model before listening (defaults to false)",
          true, &eager_load},
         {"",
          "--force-sdxl-vae-conv-scale",
@@ -642,10 +648,6 @@ ArgOptions SDContextParams::get_options() {
          "--vae-on-cpu",
          "deprecated; use --backend vae=cpu",
          true, &vae_on_cpu},
-        {"",
-         "--sage-attn",
-         "use native CUDA SageAttention in the diffusion model, with flash/default attention fallback",
-         true, &sage_attn},
         {"",
          "--taesd-preview-only",
          "prevents usage of taesd for decoding the final image; the VAE keeps encoding / decoding and taesd is only used for step previews",
@@ -760,6 +762,22 @@ ArgOptions SDContextParams::get_options() {
              return 0;
          }},
         {"",
+         "--linear-type",
+         "auto|i8|raw or module assignments, e.g. dit=i8 or i8,te=raw. Default: auto (currently equivalent to raw)",
+         [this](int argc, const char** argv, int index) {
+             if (++index >= argc || argv[index][0] == '\0') {
+                 LOG_ERROR("--linear-type requires auto, i8, raw, or module assignments");
+                 return -1;
+             }
+             SDOptPtr validation(sd_ctx_opt_create());
+             if (sd_opt_set_string(validation.get(), "linear_type", argv[index]) != SD_STATUS_OK) {
+                 LOG_ERROR("--linear-type: %s", sd_get_last_error());
+                 return -1;
+             }
+             linear_type = argv[index];
+             return 1;
+         }},
+        {"",
          "--conv-direct",
          "on|off|auto or diffusion/vae/controlnet assignments (default: on), e.g. on,vae=off. Overrides legacy convolution flags",
          [this](int argc, const char** argv, int index) {
@@ -771,41 +789,67 @@ ArgOptions SDContextParams::get_options() {
              return 1;
          }},
         {"",
-         "--flash-attn",
-         "on|off|auto or module assignments (default: on), e.g. on,te=off. Last repeated option wins",
+         "--attn-type",
+         "auto|flash|sage|sage1|sage2|sage2++|sage3|int8|sol|spark|off (i8 is an alias of int8) or module assignments (default: auto), "
+         "e.g. auto,diffusion=sol,te=off. All sage modes, int8, sol, and spark are diffusion-only and use flash attention "
+         "for unsupported layers. Repeated options and their aliases merge in order",
          [this](int argc, const char** argv, int index) {
-             if (++index >= argc) {
+             if (++index >= argc || argv[index][0] == '\0') {
+                 LOG_ERROR("--attn-type requires auto, flash, sage, sage1, sage2, sage2++, sage3, int8, sol, spark, off, or module assignments");
+                 return -1;
+             }
+             return append_attn_type("--attn-type", argv[index]) ? 1 : -1;
+         }},
+        {"",
+         "--flash-attn",
+         "alias of --attn-type with on mapped to flash: on|off|auto or module assignments, e.g. auto,te=off,vae=on",
+         [this](int argc, const char** argv, int index) {
+             if (++index >= argc || argv[index][0] == '\0') {
                  LOG_ERROR("--flash-attn requires on, off, or auto");
                  return -1;
              }
-             const std::string value = argv[index];
-             if (value.empty()) {
-                 LOG_ERROR("--flash-attn requires a nonempty value");
-                 return -1;
+             std::string spec;
+             std::stringstream parts(argv[index]);
+             std::string part;
+             while (std::getline(parts, part, ',')) {
+                 const size_t eq  = part.find('=');
+                 std::string mode = eq == std::string::npos ? part : part.substr(eq + 1);
+                 mode.erase(0, mode.find_first_not_of(" \t"));
+                 mode.erase(mode.find_last_not_of(" \t") + 1);
+                 if (mode == "on") {
+                     mode = "flash";
+                 } else if (mode != "off" && mode != "auto") {
+                     LOG_ERROR("--flash-attn: invalid mode '%s': expected on, off, or auto", mode.c_str());
+                     return -1;
+                 }
+                 spec += (spec.empty() ? "" : ",") + (eq == std::string::npos ? mode : part.substr(0, eq + 1) + mode);
              }
-             flash_attn_mode = value;
-             return 1;
+             return append_attn_type("--flash-attn", spec) ? 1 : -1;
+         }},
+        {"",
+         "--sage-attn",
+         "alias of --attn-type diffusion=sage: native CUDA SageAttention in the diffusion model, with flash attention fallback",
+         [this](int, const char**, int) {
+             return append_attn_type("--sage-attn", "diffusion=sage") ? 0 : -1;
          }},
         {"",
          "--fa",
-         "deprecated; use --flash-attn on",
+         "deprecated; use --attn-type flash",
          [this](int, const char**, int) {
-             LOG_WARN("--fa is deprecated; use --flash-attn on instead.");
-             flash_attn_mode = "on";
-             return 0;
+             LOG_WARN("--fa is deprecated; use --attn-type flash instead.");
+             return append_attn_type("--fa", "flash") ? 0 : -1;
          }},
         {"",
          "--diffusion-fa",
-         "deprecated; use --flash-attn off,diffusion=on",
+         "deprecated; use --attn-type off,diffusion=flash",
          [this](int, const char**, int) {
-             LOG_WARN("--diffusion-fa is deprecated; use --flash-attn off,diffusion=on instead.");
-             flash_attn_mode = "off,diffusion=on";
-             return 0;
+             LOG_WARN("--diffusion-fa is deprecated; use --attn-type off,diffusion=flash instead.");
+             return append_attn_type("--diffusion-fa", "off,diffusion=flash") ? 0 : -1;
          }},
         {"",
          "--auto-fit",
-         "on|off (default: on). Preserve --backend (otherwise select one GPU) and place weights on the compute GPU, "
-         "RAM, another GPU, or disk in that order, according to available memory (--max-vram limits GPU budgets). "
+         "on|off (default: on). Preserve --backend (otherwise select one GPU) and move components to another GPU "
+         "when the weights do not fit the main GPU and RAM (--max-vram limits GPU budgets). "
          "Disabled by explicit --params-backend; uses automatic graph segmentation when needed",
          [this](int argc, const char** argv, int index) {
              return parse_on_off_arg(argc, argv, index, "--auto-fit", auto_fit);
@@ -835,15 +879,28 @@ ArgOptions SDContextParams::get_options() {
          on_prediction_arg},
         {"",
          "--lora-apply-mode",
-         "the way to apply LoRA, one of [auto, immediately, at_runtime], default is auto. "
-         "In auto mode, if the model weights contain any quantized parameters, the at_runtime mode will be used; otherwise, immediately will be used."
-         "The immediately mode may have precision and compatibility issues with quantized parameters, "
-         "but it usually offers faster inference speed and, in some cases, lower memory usage. "
-         "The at_runtime mode, on the other hand, is exactly the opposite.",
+         "Select auto (default), merge (merge into model weights), or forward (apply in the forward graph). "
+         "Auto selects merge for unquantized and INT8 tensorwise weights on the compute backend or in CPU RAM, "
+         "unless row splitting is active. It selects forward otherwise. "
+         "The deprecated aliases immediately (merge) and at_runtime (forward) still work and will be removed in a future release.",
          on_lora_apply_mode_arg},
     };
 
     return options;
+}
+
+bool SDContextParams::append_attn_type(const char* option, const std::string& spec) {
+    SDOptPtr validation(sd_ctx_opt_create());
+    if (sd_opt_set_string(validation.get(), "attn_type", spec.c_str()) != SD_STATUS_OK) {
+        LOG_ERROR("%s: %s", option, sd_get_last_error());
+        return false;
+    }
+    attn_type = attn_type ? *attn_type + "," + spec : spec;
+    return true;
+}
+
+bool SDContextParams::register_rpc_devices() const {
+    return !rpc_servers || sd_add_rpc_servers(rpc_servers->c_str());
 }
 
 bool SDContextParams::print_devices() const {
@@ -1011,10 +1068,11 @@ std::string SDContextParams::to_string() const {
         << "  sampler_rng_type: " << sd_rng_type_name(sampler_rng_type) << ",\n"
         << "  offload_params_to_cpu: " << (offload_params_to_cpu ? "true" : "false") << ",\n"
         << "  max_vram: \"" << max_vram << "\",\n"
-        << "  disable_prefetch: " << (disable_prefetch ? "true" : "false") << ",\n"
-        << "  disable_segmented_compute: " << (disable_segmented_compute ? "true" : "false") << ",\n"
-        << "  batched_cfg: " << (batched_cfg ? "true" : "false") << ",\n"
-        << "  eager_load: " << (eager_load ? "true" : "false") << ",\n"
+        << "  max_ram: \"" << max_ram << "\",\n"
+        << "  disable_prefetch: " << disable_prefetch << ",\n"
+        << "  disable_segmented_compute: " << disable_segmented_compute << ",\n"
+        << "  batched_cfg: " << batched_cfg << ",\n"
+        << "  eager_load: " << eager_load << ",\n"
         << "  backend: \"" << backend << "\",\n"
         << "  params_backend: \"" << params_backend << "\",\n"
         << "  split_mode: \"" << split_mode << "\",\n"
@@ -1024,10 +1082,9 @@ std::string SDContextParams::to_string() const {
         << "  control_net_cpu: " << (control_net_cpu ? "true" : "false") << ",\n"
         << "  clip_on_cpu: " << (clip_on_cpu ? "true" : "false") << ",\n"
         << "  vae_on_cpu: " << (vae_on_cpu ? "true" : "false") << ",\n"
-        << "  flash_attn_mode: " << flash_attn_mode << ",\n"
-        << "  conv_direct_mode: " << (conv_direct_mode.empty() ? "auto (legacy flags honored)" : conv_direct_mode) << ",\n"
-        << "  sage_attn: " << (sage_attn ? "true" : "false") << ",\n"
-        << "  conditioning_cache_dir: " << conditioning_cache_dir << ",\n"
+        << "  attn_type: " << attn_type << ",\n"
+        << "  conv_direct_mode: " << conv_direct_mode << ",\n"
+        << "  linear_type: " << linear_type.value_or("auto") << ",\n"
         << "  linear_scale: " << linear_scale << ",\n"
         << "  attn_scale: " << attn_scale << ",\n"
         << "  diffusion_conv_direct: " << (diffusion_conv_direct ? "true" : "false") << ",\n"
@@ -1040,7 +1097,24 @@ std::string SDContextParams::to_string() const {
     return oss.str();
 }
 
-sd_ctx_params_t SDContextParams::to_sd_ctx_params_t() {
+bool SDContextParams::configure_dgl(sd_dgl_ctx_t* ctx) const {
+    auto set = [ctx](const char* key, const auto& option) {
+        return !option || sd_dgl_ctx_set(ctx, key, std::to_string(*option).c_str());
+    };
+    return (!max_vram || sd_dgl_ctx_set(ctx, "max_vram", max_vram->c_str())) &&
+           (!max_ram || max_ram->empty() || sd_dgl_ctx_set(ctx, "max_ram", max_ram->c_str())) &&
+           (!linear_type || sd_dgl_ctx_set(ctx, "linear_type", linear_type->c_str())) &&
+           set("auto_fit", auto_fit) &&
+           set("conditioning_cache_size", conditioning_cache_size) &&
+           set("batched_cfg", batched_cfg) &&
+           set("n_threads", n_threads) &&
+           set("enable_mmap", enable_mmap) &&
+           set("eager_load", eager_load) &&
+           set("disable_prefetch", disable_prefetch) &&
+           set("disable_segmented_compute", disable_segmented_compute);
+}
+
+SDOptPtr SDContextParams::to_context_opt() {
     prepare_backend_assignments();
     embedding_vec.clear();
     embedding_vec.reserve(embedding_map.size());
@@ -1051,64 +1125,69 @@ sd_ctx_params_t SDContextParams::to_sd_ctx_params_t() {
         embedding_vec.emplace_back(item);
     }
 
-    sd_ctx_params_t sd_ctx_params;
-    sd_ctx_params_init(&sd_ctx_params);
-    sd_ctx_params.model_path                      = model_path.c_str();
-    sd_ctx_params.clip_l_path                     = clip_l_path.c_str();
-    sd_ctx_params.clip_g_path                     = clip_g_path.c_str();
-    sd_ctx_params.clip_vision_path                = clip_vision_path.c_str();
-    sd_ctx_params.t5xxl_path                      = t5xxl_path.c_str();
-    sd_ctx_params.llm_path                        = llm_path.c_str();
-    sd_ctx_params.llm_vision_path                 = llm_vision_path.c_str();
-    sd_ctx_params.tokenizer                       = tokenizer.c_str();
-    sd_ctx_params.diffusion_model_path            = diffusion_model_path.c_str();
-    sd_ctx_params.high_noise_diffusion_model_path = high_noise_diffusion_model_path.c_str();
-    sd_ctx_params.uncond_diffusion_model_path     = uncond_diffusion_model_path.c_str();
-    sd_ctx_params.embeddings_connectors_path      = embeddings_connectors_path.c_str();
-    sd_ctx_params.vae_path                        = vae_path.c_str();
-    sd_ctx_params.audio_vae_path                  = audio_vae_path.c_str();
-    sd_ctx_params.audio_encoder_path              = audio_encoder_path.c_str();
-    sd_ctx_params.taesd_path                      = taesd_path.c_str();
-    sd_ctx_params.control_net_path                = control_net_path.c_str();
-    sd_ctx_params.ip_adapter_path                 = ip_adapter_path.c_str();
-    sd_ctx_params.motion_module_path              = motion_module_path.c_str();
-    sd_ctx_params.embeddings                      = embedding_vec.data();
-    sd_ctx_params.embedding_count                 = static_cast<uint32_t>(embedding_vec.size());
-    sd_ctx_params.photo_maker_path                = photo_maker_path.c_str();
-    sd_ctx_params.pulid_weights_path              = pulid_weights_path.c_str();
-    sd_ctx_params.tensor_type_rules               = tensor_type_rules.c_str();
-    sd_ctx_params.n_threads                       = n_threads;
-    sd_ctx_params.conditioning_cache_size         = conditioning_cache_size;
-    sd_ctx_params.conditioning_cache_dir          = conditioning_cache_dir.c_str();
-    sd_ctx_params.wtype                           = wtype;
-    sd_ctx_params.rng_type                        = rng_type;
-    sd_ctx_params.sampler_rng_type                = sampler_rng_type;
-    sd_ctx_params.prediction                      = prediction;
-    sd_ctx_params.lora_apply_mode                 = lora_apply_mode;
-    sd_ctx_params.enable_mmap                     = enable_mmap;
-    sd_ctx_params.flash_attn_mode                 = flash_attn_mode.c_str();
-    sd_ctx_params.conv_direct_mode                = conv_direct_mode.c_str();
-    sd_ctx_params.sage_attn                       = sage_attn;
-    sd_ctx_params.linear_scale                    = linear_scale;
-    sd_ctx_params.attn_scale                      = attn_scale;
-    sd_ctx_params.tae_preview_only                = taesd_preview_only;
-    sd_ctx_params.diffusion_conv_direct           = diffusion_conv_direct;
-    sd_ctx_params.vae_conv_direct                 = vae_conv_direct;
-    sd_ctx_params.force_sdxl_vae_conv_scale       = force_sdxl_vae_conv_scale;
-    sd_ctx_params.vae_format                      = str_to_vae_format(vae_format);
-    sd_ctx_params.max_vram                        = max_vram.c_str();
-    sd_ctx_params.disable_prefetch                = disable_prefetch;
-    sd_ctx_params.disable_segmented_compute       = disable_segmented_compute;
-    sd_ctx_params.batched_cfg                     = batched_cfg;
-    sd_ctx_params.eager_load                      = eager_load;
-    sd_ctx_params.release_te_after_encode         = release_te_after_encode;
-    sd_ctx_params.backend                         = effective_backend.c_str();
-    sd_ctx_params.params_backend                  = effective_params_backend.c_str();
-    sd_ctx_params.split_mode                      = split_mode.c_str();
-    sd_ctx_params.auto_fit                        = auto_fit;
-    sd_ctx_params.rpc_servers                     = rpc_servers.c_str();
-    sd_ctx_params.model_args                      = model_args.empty() ? nullptr : model_args.c_str();
-    return sd_ctx_params;
+    SDOptBuilder opt(sd_ctx_opt_create());
+    opt.set_string("model_path", model_path);
+    opt.set_string("clip_l_path", clip_l_path);
+    opt.set_string("clip_g_path", clip_g_path);
+    opt.set_string("clip_vision_path", clip_vision_path);
+    opt.set_string("t5xxl_path", t5xxl_path);
+    opt.set_string("llm_path", llm_path);
+    opt.set_string("llm_vision_path", llm_vision_path);
+    opt.set_string("tokenizer", tokenizer);
+    opt.set_string("diffusion_model_path", diffusion_model_path);
+    opt.set_string("high_noise_diffusion_model_path", high_noise_diffusion_model_path);
+    opt.set_string("uncond_diffusion_model_path", uncond_diffusion_model_path);
+    opt.set_string("embeddings_connectors_path", embeddings_connectors_path);
+    opt.set_string("vae_path", vae_path);
+    opt.set_string("audio_vae_path", audio_vae_path);
+    opt.set_string("audio_encoder_path", audio_encoder_path);
+    opt.set_string("taesd_path", taesd_path);
+    opt.set_string("control_net_path", control_net_path);
+    if (!ip_adapter_path.empty())
+        opt.set_string("ip_adapter_path", ip_adapter_path);
+    if (!motion_module_path.empty())
+        opt.set_string("motion_module_path", motion_module_path);
+    if (!photo_maker_path.empty())
+        opt.set_string("photo_maker_path", photo_maker_path);
+    if (!pulid_weights_path.empty())
+        opt.set_string("pulid_weights_path", pulid_weights_path);
+    opt.set_string("tensor_type_rules", tensor_type_rules);
+    opt.set_int("n_threads", n_threads);
+    opt.set_int("conditioning_cache_size", conditioning_cache_size);
+    if (wtype != SD_TYPE_COUNT)
+        opt.set_string("wtype", sd_type_name(wtype));
+    opt.set_string("rng_type", rng_type);
+    opt.set_string("sampler_rng_type", sampler_rng_type);
+    opt.set_string("prediction", prediction);
+    opt.set_string("lora_apply_mode", lora_apply_mode);
+    opt.set_bool("enable_mmap", enable_mmap);
+    opt.set_string("attn_type", attn_type);
+    opt.set_string("conv_direct_mode", conv_direct_mode);
+    opt.set_string("linear_type", linear_type);
+    opt.set_float("linear_scale", linear_scale);
+    opt.set_float("attn_scale", attn_scale);
+    opt.set_bool("tae_preview_only", taesd_preview_only);
+    opt.set_bool("diffusion_conv_direct", diffusion_conv_direct);
+    opt.set_bool("vae_conv_direct", vae_conv_direct);
+    opt.set_bool("force_sdxl_vae_conv_scale", force_sdxl_vae_conv_scale);
+    opt.set_string("vae_format", vae_format);
+    opt.set_string("max_vram", max_vram);
+    opt.set_string("max_ram", max_ram);
+    opt.set_bool("disable_prefetch", disable_prefetch);
+    opt.set_bool("disable_segmented_compute", disable_segmented_compute);
+    opt.set_bool("batched_cfg", batched_cfg);
+    opt.set_bool("eager_load", eager_load);
+    opt.set_bool("run_once", run_once);
+    if (backend || !effective_backend.empty())
+        opt.set_string("backend", effective_backend);
+    if (params_backend || !effective_params_backend.empty())
+        opt.set_string("params_backend", effective_params_backend);
+    opt.set_string("split_mode", split_mode);
+    opt.set_bool("auto_fit", auto_fit);
+    opt.set_string("rpc_servers", rpc_servers);
+    opt.set_string("model_args", model_args);
+    opt.set_embeddings("embeddings", embedding_vec.data(), embedding_vec.size());
+    return opt.finish();
 }
 
 SDGenerationParams::SDGenerationParams() {
@@ -1857,11 +1936,11 @@ ArgOptions SDGenerationParams::get_options() {
          on_ref_video_arg},
         {"",
          "--ref-video-audio",
-         "WAV soundtrack paired by index with --ref-video (can be used multiple times)",
+         "soundtrack overriding embedded audio, paired by index with --ref-video (can be used multiple times)",
          on_ref_video_audio_arg},
         {"",
          "--ref-audio",
-         "standalone WAV reference for MiniMax-H3 Ref2VA (can be used multiple times)",
+         "standalone audio reference for MiniMax-H3 Ref2VA (can be used multiple times)",
          on_ref_audio_arg},
         {"",
          "--audio",
@@ -1914,16 +1993,15 @@ static bool is_base64(unsigned char c) {
     return std::isalnum(c) || c == '+' || c == '/';
 }
 
-static std::vector<uint8_t> decode_base64_bytes(const std::string& encoded_string) {
-    int in_len = static_cast<int>(encoded_string.size());
+static std::vector<uint8_t> decode_base64_bytes(std::string_view encoded_string) {
     int i      = 0;
     int j      = 0;
-    int in_    = 0;
+    size_t in_ = 0;
     uint8_t char_array_4[4];
     uint8_t char_array_3[3];
     std::vector<uint8_t> ret;
 
-    while (in_len-- && encoded_string[in_] != '=' && is_base64(encoded_string[in_])) {
+    while (in_ < encoded_string.size() && encoded_string[in_] != '=' && is_base64(encoded_string[in_])) {
         char_array_4[i++] = encoded_string[in_];
         in_++;
         if (i == 4) {
@@ -1963,6 +2041,24 @@ static std::vector<uint8_t> decode_base64_bytes(const std::string& encoded_strin
     return ret;
 }
 
+bool decode_base64_bytes_strict(std::string_view encoded, std::vector<uint8_t>& bytes) {
+    if (encoded.size() % 4 != 0)
+        return false;
+    const auto data = encoded.substr(0, encoded.find('='));
+    if (data.find_first_not_of(k_base64_chars) != std::string_view::npos)
+        return false;
+    if (data.size() != encoded.size()) {
+        const auto padding = encoded.substr(data.size());
+        if (padding != "=" && padding != "==")
+            return false;
+        const auto last_digit = k_base64_chars.find(data.back());
+        if (last_digit % (padding.size() == 1 ? 4 : 16) != 0)
+            return false;
+    }
+    bytes = decode_base64_bytes(data);
+    return true;
+}
+
 bool decode_base64_image(const std::string& encoded_input,
                          int target_channels,
                          int expected_width,
@@ -1983,7 +2079,7 @@ bool decode_base64_image(const std::string& encoded_input,
     int decoded_height   = 0;
     int resolved_channel = target_channels;
     uint8_t* raw_data    = load_image_from_memory(reinterpret_cast<const char*>(image_bytes.data()),
-                                                  static_cast<int>(image_bytes.size()),
+                                                  image_bytes.size(),
                                                   decoded_width,
                                                   decoded_height,
                                                   resolved_channel,
@@ -1995,6 +2091,56 @@ bool decode_base64_image(const std::string& encoded_input,
     }
 
     out_image.reset({(uint32_t)decoded_width, (uint32_t)decoded_height, (uint32_t)resolved_channel, raw_data});
+    return true;
+}
+
+/** Decodes a base64 AVI, animated WebP or VP8 WebM into frames that share one decoded tensor. */
+static bool decode_base64_video(const std::string& encoded_input,
+                                int fps,
+                                size_t max_frames,
+                                std::vector<SDImageOwner>& out_frames,
+                                SDAudioOwner* out_audio) {
+    std::string encoded = encoded_input;
+    auto comma_pos      = encoded.find(',');
+    if (comma_pos != std::string::npos) {
+        encoded = encoded.substr(comma_pos + 1);
+    }
+    std::vector<uint8_t> video_bytes = decode_base64_bytes(encoded);
+    if (video_bytes.empty()) {
+        return false;
+    }
+
+    sd_tensor_t* raw_frames  = nullptr;
+    sd_tensor_t* raw_samples = nullptr;
+    uint32_t sample_rate     = 0;
+    if (sd_video_decode(video_bytes.data(), video_bytes.size(), fps, max_frames, &raw_frames,
+                        out_audio ? &raw_samples : nullptr, &sample_rate) != SD_STATUS_OK) {
+        LOG_ERROR("cannot decode video input: %s", sd_get_last_error());
+        return false;
+    }
+    SDTensorPtr frames(raw_frames);
+    SDTensorPtr samples(raw_samples);
+
+    const auto channels     = uint32_t(sd_tensor_dim(frames.get(), 0));
+    const auto width        = uint32_t(sd_tensor_dim(frames.get(), 1));
+    const auto height       = uint32_t(sd_tensor_dim(frames.get(), 2));
+    const auto count        = size_t(sd_tensor_dim(frames.get(), 3));
+    const size_t frame_size = size_t(channels) * width * height;
+    auto* pixels            = const_cast<uint8_t*>(static_cast<const uint8_t*>(sd_tensor_data(frames.get())));
+    out_frames.clear();
+    out_frames.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        out_frames.emplace_back(SDImage{width, height, channels, pixels + i * frame_size, sd_tensor_retain(frames.get())});
+    }
+
+    if (out_audio) {
+        out_audio->reset();
+        if (samples) {
+            const auto* data = static_cast<const float*>(sd_tensor_data(samples.get()));
+            std::vector<float> values(data, data + sd_tensor_byte_size(samples.get()) / sizeof(float));
+            out_audio->reset(std::move(values), sample_rate, uint32_t(sd_tensor_dim(samples.get(), 0)));
+        }
+    }
     return true;
 }
 
@@ -2045,7 +2191,7 @@ static bool parse_image_array_json_field(const json& parent,
     return true;
 }
 
-/** Parses a JSON array of base64 WAV strings into owned audio clips. */
+/** Parses a JSON array of base64 audio strings into owned audio clips. */
 static bool parse_audio_array_json_field(const json& parent,
                                          const char* key,
                                          std::vector<SDAudioOwner>& out_audios) {
@@ -2077,7 +2223,7 @@ static bool parse_audio_array_json_field(const json& parent,
         std::vector<float> samples;
         uint32_t sample_rate = 0;
         uint32_t channels    = 0;
-        if (!load_wav_from_memory(audio_bytes.data(), audio_bytes.size(), samples, sample_rate, channels)) {
+        if (!load_audio_from_memory(audio_bytes.data(), audio_bytes.size(), samples, sample_rate, channels)) {
             return false;
         }
         SDAudioOwner audio;
@@ -2087,27 +2233,43 @@ static bool parse_audio_array_json_field(const json& parent,
     return true;
 }
 
-/** Parses a JSON array of per-video base64 frame arrays into owned videos. */
+/**
+ * Parses a JSON array of reference videos, each a base64 frame array or a base64 video file,
+ * into owned videos. A file's soundtrack goes to out_audios at the video's index; it is not
+ * decoded for the first explicit_audios videos, whose audio comes from ref_video_audios.
+ */
 static bool parse_video_array_json_field(const json& parent,
                                          const char* key,
-                                         std::vector<std::vector<SDImageOwner>>& out_videos) {
+                                         size_t explicit_audios,
+                                         std::vector<std::vector<SDImageOwner>>& out_videos,
+                                         std::vector<SDAudioOwner>& out_audios) {
     if (!parent.contains(key)) {
         return true;
     }
+    out_videos.clear();
+    out_audios.clear();
     if (parent.at(key).is_null()) {
-        out_videos.clear();
         return true;
     }
     if (!parent.at(key).is_array()) {
         return false;
     }
 
-    out_videos.clear();
     for (const auto& video : parent.at(key)) {
+        std::vector<SDImageOwner> frames;
+        SDAudioOwner audio;
+        if (video.is_string()) {
+            const bool explicit_audio = out_videos.size() < explicit_audios;
+            if (!decode_base64_video(video.get<std::string>(), 24, 0, frames, explicit_audio ? nullptr : &audio)) {
+                return false;
+            }
+            out_videos.push_back(std::move(frames));
+            out_audios.push_back(std::move(audio));
+            continue;
+        }
         if (!video.is_array() || video.empty()) {
             return false;
         }
-        std::vector<SDImageOwner> frames;
         for (const auto& frame : video) {
             if (!frame.is_string()) {
                 return false;
@@ -2119,6 +2281,7 @@ static bool parse_video_array_json_field(const json& parent,
             frames.push_back(std::move(image));
         }
         out_videos.push_back(std::move(frames));
+        out_audios.push_back(std::move(audio));
     }
     return true;
 }
@@ -2214,26 +2377,17 @@ static bool resolve_model_file_from_dir(const std::string& model_name,
     return false;
 }
 
-bool SDGenerationParams::parse_image_preprocess_json(const std::string& json_str) {
-    const auto value = json::parse(json_str, nullptr, false);
-    std::string rules;
-    if (value.is_string()) {
-        rules = value.get<std::string>();
-    } else if (value.is_array()) {
-        for (const auto& item : value) {
-            if (!item.is_string()) {
-                LOG_ERROR("image_preprocess must contain rule strings");
-                return false;
-            }
-            if (!rules.empty())
-                rules += ";";
-            rules += item.get<std::string>();
-        }
-    } else {
-        LOG_ERROR("image_preprocess must be a string or array of strings");
+// The model aligns the frame count (Wan turns 6 into 9), so decode up to the count it generates.
+bool SDGenerationParams::decode_control_video(sd_ctx_t* ctx, const sd_ctx_opt_t* model_options) {
+    if (control_video.empty()) {
+        return true;
+    }
+    const int frames = sd_ctx_get_video_frame_count(ctx, model_options, video_frames.value_or(6));
+    if (frames <= 0 || !decode_base64_video(control_video, fps.value_or(16), size_t(frames), control_frames, nullptr)) {
+        LOG_ERROR("invalid control_video");
         return false;
     }
-    image_preprocess = std::move(rules);
+    control_video.clear();
     return true;
 }
 
@@ -2488,13 +2642,21 @@ bool SDGenerationParams::from_json_str(
         !load_image("ip_adapter_image", 3, ip_adapter_image)) {
         return false;
     }
+    const bool has_control_video = j.contains("control_video") && !j.at("control_video").is_null();
     if (!parse_image_array_json_field(j, "ref_images", 0, ref_images) ||
-        !parse_image_array_json_field(j, "control_frames", 3, control_frames) ||
+        (!has_control_video && !parse_image_array_json_field(j, "control_frames", 3, control_frames)) ||
         !parse_audio_array_json_field(j, "ref_audios", ref_audios) ||
         !parse_audio_array_json_field(j, "ref_video_audios", ref_video_audios) ||
-        !parse_video_array_json_field(j, "ref_videos", ref_videos)) {
+        !parse_video_array_json_field(j, "ref_videos", ref_video_audios.size(), ref_videos, ref_video_file_audios)) {
         LOG_ERROR("invalid input image/audio/video array");
         return false;
+    }
+    if (has_control_video) {
+        if (!j.at("control_video").is_string() || j.at("control_video").get_ref<const std::string&>().empty()) {
+            LOG_ERROR("invalid control_video");
+            return false;
+        }
+        control_video = j.at("control_video").get<std::string>();
     }
 
     load_if_exists("start_at_step", start_at_step);
@@ -3086,7 +3248,9 @@ sd_vid_gen_params_t SDGenerationParams::to_sd_vid_gen_params_t() {
         for (auto& frame : ref_videos[i]) {
             frame_views.push_back(frame.get());
         }
-        sd_audio_t audio = i < ref_video_audios.size() ? ref_video_audios[i].get() : sd_audio_t{};
+        SDAudio audio = i < ref_video_audios.size()        ? ref_video_audios[i].get()
+                        : i < ref_video_file_audios.size() ? ref_video_file_audios[i].get()
+                                                           : SDAudio{};
         ref_video_views.push_back({frame_views.empty() ? nullptr : frame_views.data(),
                                    static_cast<int>(frame_views.size()),
                                    24,
@@ -3099,60 +3263,57 @@ sd_vid_gen_params_t SDGenerationParams::to_sd_vid_gen_params_t() {
         ref_audio_views.push_back(audio.get());
     }
 
-    sample_params.guidance.slg.layers                 = skip_layers.empty() ? nullptr : skip_layers.data();
-    sample_params.guidance.slg.layer_count            = skip_layers.size();
-    high_noise_sample_params.guidance.slg.layers      = high_noise_skip_layers.empty() ? nullptr : high_noise_skip_layers.data();
-    high_noise_sample_params.guidance.slg.layer_count = high_noise_skip_layers.size();
-    sample_params.custom_sigmas                       = custom_sigmas.empty() ? nullptr : custom_sigmas.data();
-    sample_params.custom_sigmas_count                 = static_cast<int>(custom_sigmas.size());
-    sample_params.extra_sample_args                   = extra_sample_args.empty() ? nullptr : extra_sample_args.c_str();
-    high_noise_sample_params.extra_sample_args        = high_noise_extra_sample_args.empty() ? nullptr : high_noise_extra_sample_args.c_str();
-    vae_tiling_params.extra_tiling_args               = extra_tiling_args.empty() ? nullptr : extra_tiling_args.c_str();
-    cache_params.scm_mask                             = scm_mask.empty() ? nullptr : scm_mask.c_str();
+    vae_tiling_params.extra_tiling_args = extra_tiling_args.empty() ? nullptr : extra_tiling_args.c_str();
+    cache_params.scm_mask               = scm_mask.empty() ? nullptr : scm_mask.c_str();
 
-    params.loras                     = lora_vec.empty() ? nullptr : lora_vec.data();
-    params.lora_count                = static_cast<uint32_t>(lora_vec.size());
-    params.prompt                    = prompt.c_str();
-    params.negative_prompt           = negative_prompt.c_str();
-    params.clip_skip                 = clip_skip;
-    params.init_image                = init_image.get();
-    params.end_image                 = end_image.get();
-    params.ref_images                = ref_image_views.empty() ? nullptr : ref_image_views.data();
-    params.ref_images_count          = static_cast<int>(ref_image_views.size());
-    params.ref_videos                = ref_video_views.empty() ? nullptr : ref_video_views.data();
-    params.ref_videos_count          = static_cast<int>(ref_video_views.size());
-    params.ref_audios                = ref_audio_views.empty() ? nullptr : ref_audio_views.data();
-    params.ref_audios_count          = static_cast<int>(ref_audio_views.size());
-    params.control_frames            = control_frame_views.empty() ? nullptr : control_frame_views.data();
-    params.control_frames_size       = static_cast<int>(control_frame_views.size());
-    params.width                     = get_resolved_width();
-    params.height                    = get_resolved_height();
-    params.sample_params             = sample_params;
-    params.high_noise_sample_params  = high_noise_sample_params;
-    params.moe_boundary              = moe_boundary;
-    params.strength                  = strength;
-    params.seed                      = seed;
-    params.video_frames              = video_frames;
-    params.fps                       = fps;
-    params.vace_strength             = vace_strength;
-    params.vae_tiling_params         = vae_tiling_params;
-    params.cache                     = cache_params;
-    params.hires.enabled             = hires_enabled;
-    params.hires.upscaler            = resolved_hires_upscaler;
-    params.hires.model_path          = hires_upscaler_model_path.empty() ? nullptr : hires_upscaler_model_path.c_str();
-    params.hires.scale               = hires_scale;
-    params.hires.target_width        = hires_width;
-    params.hires.target_height       = hires_height;
-    params.hires.steps               = hires_steps;
-    params.hires.denoising_strength  = hires_denoising_strength;
-    params.hires.upscale_tile_size   = hires_upscale_tile_size;
-    params.hires.custom_sigmas       = hires_custom_sigmas.empty() ? nullptr : hires_custom_sigmas.data();
-    params.hires.custom_sigmas_count = static_cast<int>(hires_custom_sigmas.size());
-    params.circular_x                = circular || circular_x;
-    params.circular_y                = circular || circular_y;
-    params.image_preprocess          = {image_preprocess.c_str()};
-    params.ref_image_args            = ref_image_args.c_str();
-    return params;
+    SDOptBuilder opt(sd_vid_gen_opt_create());
+    opt.set_string("prompt", prompt);
+    opt.set_string("negative_prompt", negative_prompt);
+    opt.set_int("clip_skip", clip_skip);
+    opt.set_image("init_image", init_image.get());
+    opt.set_image("end_image", end_image.get());
+    opt.set_int("width", width);
+    opt.set_int("height", height);
+    opt.set_float("moe_boundary", moe_boundary);
+    opt.set_float("strength", strength);
+    opt.set_int("seed", seed);
+    opt.set_int("video_frames", video_frames);
+    opt.set_int("fps", fps);
+    opt.set_float("vace_strength", vace_strength);
+    if (hires_enabled.value_or(false))
+        opt.set_bool("hires.enabled", hires_enabled);
+    opt.set_string("hires.upscaler", resolved_hires_upscaler.empty() ? hires_upscaler : std::optional<std::string>(resolved_hires_upscaler));
+    if (!hires_upscaler_model_path.empty())
+        opt.set_string("hires.model_path", hires_upscaler_model_path);
+    opt.set_float("hires.scale", hires_scale);
+    opt.set_int("hires.target_width", hires_width);
+    opt.set_int("hires.target_height", hires_height);
+    opt.set_int("hires.steps", hires_steps);
+    opt.set_float("hires.denoising_strength", hires_denoising_strength);
+    opt.set_int("hires.upscale_tile_size", hires_upscale_tile_size);
+    if (circular)
+        opt.set_bool("circular_x", true);
+    else
+        opt.set_bool("circular_x", circular_x);
+    if (circular)
+        opt.set_bool("circular_y", true);
+    else
+        opt.set_bool("circular_y", circular_y);
+    opt.set_loras("loras", lora_vec.data(), lora_vec.size());
+    opt.set_images("ref_images", ref_image_views.data(), ref_image_views.size());
+    opt.set_videos("ref_videos", ref_video_views.data(), ref_video_views.size());
+    opt.set_audios("ref_audios", ref_audio_views.data(), ref_audio_views.size());
+    opt.set_frames("control_frames", control_frame_views.data(), control_frame_views.size());
+    opt.set_floats("hires.sigmas", hires_custom_sigmas);
+    opt.set_string("sample.scheduler", high_noise_sample_params.scheduler);
+    opt.set_float("sample.flow_shift", high_noise_sample_params.flow_shift);
+    opt.set_int("sample.shifted_timestep", high_noise_sample_params.shifted_timestep);
+    set_sample_options(opt, "sample.", sample_params, skip_layers, custom_sigmas, extra_sample_args);
+    // Native video workflows share the sampler and guidance between stages.
+    opt.set_int("high_noise_sample.steps", high_noise_sample_params.sample_steps);
+    set_cache_options(opt, cache_params);
+    set_tiling_options(opt, vae_tiling_params);
+    return opt.finish();
 }
 
 std::string SDGenerationParams::to_string() const {

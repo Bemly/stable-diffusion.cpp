@@ -1,5 +1,5 @@
 #include "model/diffusion/hidream_o1.hpp"
-#include "conditioning/conditioner.hpp"
+#include "model_build_context.h"
 #include "model_definition.h"
 #include "pipeline/model_builders.h"
 

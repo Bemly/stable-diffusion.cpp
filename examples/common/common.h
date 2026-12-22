@@ -8,6 +8,7 @@
 #include <functional>
 #include <map>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "log.h"
@@ -116,6 +117,7 @@ struct ArgOptions {
 
 void add_log_options(ArgOptions& options, sd_log_level_t& level);
 bool parse_options(int argc, const char** argv, const std::vector<ArgOptions>& options_list);
+bool decode_base64_bytes_strict(std::string_view encoded, std::vector<uint8_t>& bytes);
 bool decode_base64_image(const std::string& encoded_input,
                          int target_channels,
                          int expected_width,
@@ -158,43 +160,45 @@ struct SDContextParams {
     std::map<std::string, std::string> embedding_map;
     std::vector<sd_embedding_t> embedding_vec;
 
-    rng_type_t rng_type            = CUDA_RNG;
-    rng_type_t sampler_rng_type    = RNG_TYPE_COUNT;
-    bool offload_params_to_cpu     = false;
-    std::string max_vram           = "0";
-    bool disable_prefetch          = false;
-    bool disable_segmented_compute = false;
-    bool eager_load                = false;
-    bool release_te_after_encode   = false;
-    bool batched_cfg               = true;
-    std::string backend;
-    std::string params_backend;
-    std::string split_mode;
-    std::string model_args;
-    bool auto_fit = true;
-    std::string rpc_servers;
+    std::optional<std::string> rng_type;
+    std::optional<std::string> sampler_rng_type;
+    bool offload_params_to_cpu = false;
+    std::optional<std::string> max_vram;
+    std::optional<std::string> max_ram;
+    std::optional<bool> disable_prefetch;
+    std::optional<bool> disable_segmented_compute;
+    std::optional<bool> eager_load;
+    std::optional<bool> run_once;
+    std::optional<bool> batched_cfg;
+    std::optional<std::string> backend;
+    std::optional<std::string> params_backend;
+    std::optional<std::string> split_mode;
+    std::optional<std::string> model_args;
+    std::optional<bool> auto_fit;
+    std::optional<std::string> rpc_servers;
     bool list_devices = false;
     std::string effective_backend;
     std::string effective_params_backend;
-    bool enable_mmap            = false;
-    bool control_net_cpu        = false;
-    bool clip_on_cpu            = false;
-    bool vae_on_cpu             = false;
-    std::string flash_attn_mode = "on";
-    std::string conv_direct_mode = "on";
-    bool sage_attn             = false;
-    bool diffusion_conv_direct = false;
-    bool vae_conv_direct       = false;
-    bool taesd_preview_only    = false;
+    std::optional<bool> enable_mmap;
+    bool control_net_cpu = false;
+    bool clip_on_cpu     = false;
+    bool vae_on_cpu      = false;
+    // --attn-type and its aliases append to this spec in command-line order; later defaults
+    // and module assignments override earlier ones.
+    std::optional<std::string> attn_type;
+    std::optional<std::string> conv_direct_mode;
+    std::optional<std::string> linear_type;
+    std::optional<bool> diffusion_conv_direct;
+    std::optional<bool> vae_conv_direct;
+    std::optional<bool> taesd_preview_only;
 
-    prediction_t prediction           = PREDICTION_COUNT;
-    lora_apply_mode_t lora_apply_mode = LORA_APPLY_AUTO;
+    std::optional<std::string> prediction;
+    std::optional<std::string> lora_apply_mode;
 
-    bool force_sdxl_vae_conv_scale = false;
-    float linear_scale             = 0.f;
-    float attn_scale               = 0.f;
+    std::optional<bool> force_sdxl_vae_conv_scale;
+    std::optional<float> linear_scale;
+    std::optional<float> attn_scale;
 
-    float flow_shift = INFINITY;
     ArgOptions get_options();
     bool print_devices() const;
     void build_embedding_map();
@@ -203,7 +207,10 @@ struct SDContextParams {
     bool validate(SDMode mode);
     bool resolve_and_validate(SDMode mode);
     std::string to_string() const;
-    sd_ctx_params_t to_sd_ctx_params_t();
+    SDOptPtr to_context_opt();
+    bool configure_dgl(sd_dgl_ctx_t* ctx) const;
+    bool register_rpc_devices() const;
+    bool append_attn_type(const char* option, const std::string& spec);
 };
 
 struct SDGenerationParams {
@@ -242,6 +249,7 @@ struct SDGenerationParams {
     std::vector<std::string> ref_video_audio_paths;
     std::vector<std::string> ref_audio_paths;
     std::string control_video_path;
+    std::string control_video;
 
     sd_sample_params_t sample_params;
     sd_sample_params_t high_noise_sample_params;
@@ -309,6 +317,7 @@ struct SDGenerationParams {
     std::map<std::string, SDImageOwner> prompt_images;
     std::vector<std::vector<SDImageOwner>> ref_videos;
     std::vector<SDAudioOwner> ref_video_audios;
+    std::vector<SDAudioOwner> ref_video_file_audios;
     std::vector<SDAudioOwner> ref_audios;
     SDImageOwner mask_image;
     SDImageOwner control_image;
@@ -334,6 +343,7 @@ struct SDGenerationParams {
                        const std::function<std::string(const std::string&)>& lora_path_resolver = {});
     bool parse_image_preprocess_json(const std::string& json_str);
     bool parse_prompt_images_json(const std::string& json_str);
+    bool decode_control_video(sd_ctx_t* ctx, const sd_ctx_opt_t* model_options = nullptr);
     bool initialize_cache_params();
     bool extract_and_remove_lora(const std::string& lora_model_dir);
     bool width_and_height_are_set() const;

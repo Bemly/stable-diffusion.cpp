@@ -1,5 +1,6 @@
 #include "model/diffusion/flux.hpp"
 #include "conditioning/conditioner.hpp"
+#include "conditioning/llm_conditioner.h"
 #include "model/integrations/flux.hpp"
 #include "model_definition.h"
 #include "pipeline/model_builders.h"
@@ -10,7 +11,34 @@ static bool build_flux(const sd::model_builders::Context& ctx, const TokenizerCo
     const auto version             = ctx.version;
     const auto& weight_manager     = ctx.weight_manager;
     if (version == VERSION_CHROMA || version == VERSION_CHROMA_RADIANCE) {
-        result.conditioner = std::make_shared<T5CLIPEmbedder>(ctx.backends.runtime_backend(SDBackendModule::TE),
+        if (ctx.build_conditioner) {
+            result.conditioner = std::make_shared<T5CLIPEmbedder>(ctx.backends.runtime_backend(SDBackendModule::TE),
+                                                                  tensor_storage_map,
+                                                                  false,
+                                                                  1,
+                                                                  false,
+                                                                  weight_manager,
+                                                                  sd_ctx_params->model_args.c_str());
+        }
+    } else if (version == VERSION_OVIS_IMAGE) {
+        if (ctx.build_conditioner) {
+            result.conditioner = sd::make_llm_conditioner(ctx.backends.runtime_backend(SDBackendModule::TE),
+                                                          tensor_storage_map,
+                                                          version,
+                                                          false,
+                                                          weight_manager,
+                                                          tokenizers);
+        }
+    } else {
+        if (ctx.build_conditioner) {
+            result.conditioner = std::make_shared<FluxCLIPEmbedder>(ctx.backends.runtime_backend(SDBackendModule::TE),
+                                                                    tensor_storage_map,
+                                                                    weight_manager,
+                                                                    tokenizers);
+        }
+    }
+    if (ctx.build_diffusion) {
+        result.diffusion = std::make_shared<Flux::FluxRunner>(ctx.backends.runtime_backend(SDBackendModule::DIFFUSION),
                                                               tensor_storage_map,
                                                               false,
                                                               1,

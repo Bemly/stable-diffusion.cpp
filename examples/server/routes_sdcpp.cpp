@@ -3,7 +3,8 @@
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
-#include <limits>
+#include <iterator>
+#include <utility>
 
 #include "async_jobs.h"
 #include "common/common.h"
@@ -99,7 +100,7 @@ static fs::path resolve_display_model_path(const ServerRuntime& runtime) {
     return {};
 }
 
-static json make_sample_params_json(const sd_sample_params_t& sample_params, const std::vector<int>& skip_layers, const std::vector<float>& custom_sigmas = {}) {
+static json make_sample_params_json(const SDSampleParams& sample_params, const std::optional<std::vector<int>>& skip_layers, const std::optional<std::vector<float>>& custom_sigmas) {
     const auto& guidance = sample_params.guidance;
     return {
         {"scheduler", capability_scheduler_name(sample_params.scheduler)},
@@ -168,8 +169,8 @@ static json make_img_gen_defaults_json(const SDGenerationParams& defaults, const
     };
 }
 
-static json make_vid_gen_defaults_json(const SDGenerationParams& defaults, const std::string& output_format) {
-    return {
+static json make_vid_gen_defaults_json(const SDGenerationParams& defaults, const std::string& output_format, bool high_noise) {
+    json result = {
         {"prompt", defaults.prompt},
         {"negative_prompt", defaults.negative_prompt},
         {"clip_skip", defaults.clip_skip},
@@ -181,10 +182,8 @@ static json make_vid_gen_defaults_json(const SDGenerationParams& defaults, const
         {"image_preprocess", defaults.image_preprocess},
         {"ref_image_args", defaults.ref_image_args},
         {"fps", defaults.fps},
-        {"moe_boundary", defaults.moe_boundary},
         {"vace_strength", defaults.vace_strength},
         {"sample_params", make_sample_params_json(defaults.sample_params, defaults.skip_layers, defaults.custom_sigmas)},
-        {"high_noise_sample_params", make_sample_params_json(defaults.high_noise_sample_params, defaults.high_noise_skip_layers)},
         {"hires", make_hires_json(defaults)},
         {"vae_tiling_params", make_vae_tiling_json(defaults.vae_tiling_params)},
         {"cache_mode", defaults.cache_mode},
@@ -194,6 +193,15 @@ static json make_vid_gen_defaults_json(const SDGenerationParams& defaults, const
         {"output_format", output_format},
         {"output_compression", 100},
     };
+    if (high_noise) {
+        result["moe_boundary"]             = defaults.moe_boundary;
+        result["high_noise_sample_params"] = {
+            {"scheduler", defaults.high_noise_sample_params.scheduler},
+            {"sample_steps", defaults.high_noise_sample_params.sample_steps},
+            {"flow_shift", finite_number_or_null(defaults.high_noise_sample_params.flow_shift)},
+        };
+    }
+    return result;
 }
 
 static json make_img_gen_features_json() {
@@ -214,7 +222,7 @@ static json make_img_gen_features_json() {
 }
 
 /** Builds the default feature set advertised for vid_gen requests. */
-static json make_vid_gen_features_json() {
+static json make_vid_gen_features_json(bool high_noise) {
     return {
         {"init_image", true},
         {"end_image", true},
@@ -222,7 +230,7 @@ static json make_vid_gen_features_json() {
         {"ref_videos", true},
         {"ref_audios", true},
         {"ref_video_audios", true},
-        {"high_noise_sample_params", true},
+        {"high_noise_sample_params", high_noise},
         {"lora", true},
         {"vae_tiling", true},
         {"cache", true},
@@ -381,9 +389,9 @@ static json make_capabilities_json(ServerRuntime& runtime) {
         features_by_mode["img_gen"]       = recipe_features(make_img_gen_features_json(), false);
     }
     if (supports_vid) {
-        defaults_by_mode["vid_gen"]       = make_vid_gen_defaults_json(defaults, default_vid_output_format);
-        output_formats_by_mode["vid_gen"] = video_output_formats;
-        features_by_mode["vid_gen"]       = recipe_features(make_vid_gen_features_json(), true);
+        const bool high_noise       = generation_features.at("high_noise").get<bool>();
+        defaults_by_mode["vid_gen"] = make_vid_gen_defaults_json(defaults, default_vid_output_format, high_noise);
+        features_by_mode["vid_gen"] = recipe_features(make_vid_gen_features_json(high_noise), true);
     }
 
     json top_level_defaults       = json::object();
@@ -411,13 +419,26 @@ static json make_capabilities_json(ServerRuntime& runtime) {
         {"stem", model_path.stem().u8string()},
         {"path", model_path.u8string()},
     };
-    result["generation_features"] = generation_features;
-    result["runtime"]             = model_status(runtime);
-    result["current_mode"]        = current_mode;
-    result["supported_modes"]     = supported_modes;
-    result["defaults"]            = top_level_defaults;
-    result["defaults_by_mode"]    = defaults_by_mode;
-    result["limits"]              = {
+    result["generation_features"]        = generation_features;
+    result["generation_model_selection"] = true;
+    result["media_view"]                 = runtime.svr_params->media_view;
+    if (runtime.svr_params->media_view && !runtime.svr_params->output_dir.empty()) {
+        const auto& output  = runtime.models->file_access.output;
+        auto paths          = json::array({output.generic_u8string()});
+        const auto relative = output.lexically_relative(fs::weakly_canonical(fs::current_path()));
+        if (!relative.empty())
+            paths.push_back(relative.generic_u8string());
+        result["media_output"] = {{"paths", std::move(paths)}};
+#ifdef _WIN32
+        result["media_output"]["case_insensitive"] = true;
+#endif
+    }
+    result["runtime"]          = model_status(runtime);
+    result["current_mode"]     = current_mode;
+    result["supported_modes"]  = supported_modes;
+    result["defaults"]         = top_level_defaults;
+    result["defaults_by_mode"] = defaults_by_mode;
+    result["limits"]           = {
         {"min_width", 64},
         {"max_width", k_max_generation_dimension},
         {"min_height", 64},
@@ -498,9 +519,33 @@ static bool parse_vid_gen_request(const json& body,
     return true;
 }
 
-void register_sdcpp_api_endpoints(httplib::Server& svr, ServerRuntime& rt) {
-    ServerRuntime* runtime = &rt;
-    RuntimeRoutes routes(svr, rt);
+bool parse_native_job_request(const json& body, ServerRuntime& runtime, AsyncGenerationJob& job, std::string& error_message) {
+    if (const auto preview = body.find("preview"); preview != body.end()) {
+        const auto* mode  = preview->get_ptr<const std::string*>();
+        const auto& modes = example_options::preview_modes;
+        if (!mode || std::find(std::begin(modes), std::end(modes), *mode) == std::end(modes)) {
+            error_message = "preview must be none, proj, tae or vae";
+            return false;
+        }
+    }
+    if (job.kind != AsyncJobKind::VidGen)
+        return parse_img_gen_request(body, runtime, job.img_gen, error_message);
+    if (!parse_vid_gen_request(body, runtime, job.vid_gen, error_message))
+        return false;
+    // A selected model is only active once the job starts, so its frame count is not known yet.
+    return job.model || decode_native_job_control_video(runtime, job, error_message);
+}
+
+bool decode_native_job_control_video(ServerRuntime& runtime,
+                                     AsyncGenerationJob& job,
+                                     std::string& error_message,
+                                     const sd_ctx_opt_t* model_options) {
+    if (job.kind == AsyncJobKind::VidGen && !job.vid_gen.gen_params.decode_control_video(runtime.sd_ctx, model_options)) {
+        error_message = "invalid control_video";
+        return false;
+    }
+    return true;
+}
 
     routes.get("/sdcpp/v1/capabilities", [runtime](const httplib::Request&, httplib::Response& res) {
         res.status = 200;
@@ -992,6 +1037,7 @@ void register_sdcpp_api_endpoints(httplib::Server& svr, ServerRuntime& rt) {
     });
 
     routes.get(R"(/sdcpp/v1/jobs/([A-Za-z0-9_\-]+))", [runtime](const httplib::Request& req, httplib::Response& res) {
+        res.set_header("Cache-Control", "no-store");
         AsyncJobManager& manager = *runtime->async_job_manager;
         std::lock_guard<std::mutex> lock(manager.mutex);
         purge_expired_jobs(manager);
@@ -1014,6 +1060,7 @@ void register_sdcpp_api_endpoints(httplib::Server& svr, ServerRuntime& rt) {
     });
 
     routes.post(R"(/sdcpp/v1/jobs/([A-Za-z0-9_\-]+)/cancel)", [runtime](const httplib::Request& req, httplib::Response& res) {
+        res.set_header("Cache-Control", "no-store");
         AsyncJobManager& manager = *runtime->async_job_manager;
         std::lock_guard<std::mutex> lock(manager.mutex);
         purge_expired_jobs(manager);
@@ -1038,16 +1085,8 @@ void register_sdcpp_api_endpoints(httplib::Server& svr, ServerRuntime& rt) {
                 res.set_content(R"({"error":"job queue state changed before cancellation"})", "application/json");
                 return;
             }
-            res.status = 200;
-            res.set_content(make_async_job_json(manager, job).dump(), "application/json");
-            return;
-        }
-
-        if (job.status == AsyncJobStatus::Generating) {
+        } else if (job.status == AsyncJobStatus::Generating) {
             job.cancel_requested.store(true);
-            res.status = 200;
-            res.set_content(make_async_job_json(manager, job).dump(), "application/json");
-            return;
         }
 
         res.status = 200;

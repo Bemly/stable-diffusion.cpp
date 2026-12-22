@@ -33,6 +33,25 @@ const std::vector<ModelDefinition>& lens_definitions();
 const std::vector<ModelDefinition>& iris_definitions();
 const std::vector<ModelDefinition>& sd_definitions();
 const std::vector<ModelDefinition>& moss_image_definitions();
+const std::vector<ModelDefinition>& seedvr2_definitions();
+const std::vector<ModelDefinition>& kandinsky_imagesr_definitions();
+const std::vector<ModelDefinition>& nucleus_image_definitions();
+
+static bool valid_model_id(std::string_view id) {
+    if (id.empty() || id == "auto" || id.front() < 'a' || id.front() > 'z')
+        return false;
+    bool separator = false;
+    for (char c : id) {
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+            separator = false;
+        } else if (c == '_' && !separator) {
+            separator = true;
+        } else {
+            return false;
+        }
+    }
+    return !separator;
+}
 
 static const std::array<const ModelDefinition*, VERSION_COUNT>& model_definitions() {
     static const auto definitions = [] {
@@ -76,6 +95,9 @@ static const std::array<const ModelDefinition*, VERSION_COUNT>& model_definition
         append(iris_definitions());
         append(sd_definitions());
         append(moss_image_definitions());
+        append(seedvr2_definitions());
+        append(kandinsky_imagesr_definitions());
+        append(nucleus_image_definitions());
         for (const auto* definition : result) {
             if (!definition)
                 throw std::logic_error("missing model registration");

@@ -542,6 +542,188 @@ namespace ZImage {
         }
     };
 
+    class ControlNet : public GGMLBlock {
+        ZImageConfig config_;
+        int num_layers         = 0;
+        int num_refiner_layers = 0;
+
+    public:
+        static bool has_weights(const String2TensorStorage& weights) {
+            return weights.count("control_all_x_embedder.2-1.weight") != 0;
+        }
+
+        static ZImageConfig detect_config(const String2TensorStorage& weights) {
+            ZImageConfig config;
+            const auto projection = weights.find("control_all_x_embedder.2-1.weight");
+            const auto q          = weights.find("control_layers.0.attention.to_q.weight");
+            const auto k          = weights.find("control_layers.0.attention.to_k.weight");
+            const auto norm       = weights.find("control_layers.0.attention.norm_q.weight");
+            if (projection == weights.end() || q == weights.end() || k == weights.end() ||
+                projection->second.logical_ne0() != config.patch_size * config.patch_size * CONTROL_IN_CHANNELS)
+                throw std::runtime_error("invalid Z-Image ControlNet weights");
+            config.hidden_size = projection->second.ne[1];
+            config.qk_norm     = norm != weights.end();
+            if (config.qk_norm)
+                config.head_dim = norm->second.ne[0];
+            if (config.head_dim <= 0 || config.hidden_size <= 0 ||
+                q->second.ne[1] % config.head_dim || k->second.ne[1] % config.head_dim ||
+                q->second.ne[1] == 0 || k->second.ne[1] == 0)
+                throw std::runtime_error("invalid Z-Image ControlNet attention dimensions");
+            config.num_heads    = q->second.ne[1] / config.head_dim;
+            config.num_kv_heads = k->second.ne[1] / config.head_dim;
+            return config;
+        }
+
+        ControlNet(const ZImageConfig& config, const String2TensorStorage& tensor_storage_map)
+            : config_(config) {
+            for (const auto& pair : tensor_storage_map) {
+                if (starts_with(pair.first, "control_layers.")) {
+                    auto items = split_string(pair.first, '.');
+                    if (items.size() > 1) {
+                        num_layers = std::max(num_layers, atoi(items[1].c_str()) + 1);
+                    }
+                } else if (starts_with(pair.first, "control_noise_refiner.")) {
+                    auto items = split_string(pair.first, '.');
+                    if (items.size() > 1) {
+                        num_refiner_layers = std::max(num_refiner_layers, atoi(items[1].c_str()) + 1);
+                    }
+                }
+            }
+
+            if (num_layers <= 0 || num_refiner_layers <= 0)
+                throw std::runtime_error("Z-Image ControlNet requires main and noise refiner blocks");
+
+            blocks["control_all_x_embedder.2-1"] = std::make_shared<Linear>(config.patch_size * config.patch_size * CONTROL_IN_CHANNELS, config.hidden_size);
+
+            for (int i = 0; i < num_refiner_layers; i++) {
+                std::string name = "control_noise_refiner." + std::to_string(i);
+                auto block       = std::make_shared<ZImageControlTransformerBlock>(i,
+                                                                                   config.hidden_size,
+                                                                                   config.head_dim,
+                                                                                   config.num_heads,
+                                                                                   config.num_kv_heads,
+                                                                                   config.multiple_of,
+                                                                                   config.ffn_dim_multiplier,
+                                                                                   config.norm_eps,
+                                                                                   config.qk_norm,
+                                                                                   tensor_storage_map.find(name + ".before_proj.weight") != tensor_storage_map.end());
+
+                blocks[name] = block;
+            }
+
+            for (int i = 0; i < num_layers; i++) {
+                std::string name = "control_layers." + std::to_string(i);
+                auto block       = std::make_shared<ZImageControlTransformerBlock>(i,
+                                                                                   config.hidden_size,
+                                                                                   config.head_dim,
+                                                                                   config.num_heads,
+                                                                                   config.num_kv_heads,
+                                                                                   config.multiple_of,
+                                                                                   config.ffn_dim_multiplier,
+                                                                                   config.norm_eps,
+                                                                                   config.qk_norm,
+                                                                                   tensor_storage_map.find(name + ".before_proj.weight") != tensor_storage_map.end());
+
+                blocks[name] = block;
+            }
+        }
+
+        bool compatible(const ZImageConfig& config) const {
+            return config_.patch_size == config.patch_size && config_.hidden_size == config.hidden_size &&
+                   config_.head_dim == config.head_dim && config_.num_heads == config.num_heads &&
+                   config_.num_kv_heads == config.num_kv_heads && num_refiner_layers == config.num_refiner_layers &&
+                   num_layers <= (config.num_layers + 1) / 2;
+        }
+
+        ggml_tensor* forward_refiner(GGMLRunnerContext* ctx,
+                                     ggml_tensor* control,
+                                     ggml_tensor* img,
+                                     ggml_tensor* img_pe,
+                                     ggml_tensor* img_pad_token,
+                                     ggml_tensor* t_emb,
+                                     float strength,
+                                     const std::string& group,
+                                     std::vector<ggml_tensor*>& ref_hints) const {
+            auto all_x_embedder = std::dynamic_pointer_cast<Linear>(blocks.at("control_all_x_embedder.2-1"));
+
+            auto c = all_x_embedder->forward(ctx, control);
+            sd::ggml_graph_cut::mark_graph_cut(c, group + ".prelude", "control");
+
+            int64_t N       = c->ne[2];
+            int64_t n_token = c->ne[1];
+
+            int64_t n_pad_token = Rope::bound_mod(static_cast<int>(n_token), SEQ_MULTI_OF);
+            if (n_pad_token > 0) {
+                auto ctrl_pad_tokens = ggml_repeat_4d(ctx->ggml_ctx, img_pad_token, img_pad_token->ne[0], n_pad_token, N, 1);
+                c                    = ggml_concat(ctx->ggml_ctx, c, ctrl_pad_tokens, 1);
+            }
+
+            for (int i = 0; i < num_refiner_layers; i++) {
+                auto block = std::dynamic_pointer_cast<ZImageControlTransformerBlock>(blocks.at("control_noise_refiner." + std::to_string(i)));
+
+                auto out = block->forward(ctx, c, img_pe, img, t_emb);
+                c        = out.second;
+                ref_hints.push_back(ggml_ext_scale(ctx, out.first, strength));
+                sd::ggml_graph_cut::mark_graph_cut(c, group + ".noise_refiner." + std::to_string(i), "control");
+            }
+
+            return c;
+        }
+
+        std::vector<ggml_tensor*> forward_main(GGMLRunnerContext* ctx,
+                                               ggml_tensor* control_ctx,
+                                               ggml_tensor* img_c,
+                                               ggml_tensor* txt,
+                                               ggml_tensor* pe,
+                                               ggml_tensor* t_emb,
+                                               float strength,
+                                               const std::string& group) const {
+            auto unified_c    = ggml_concat(ctx->ggml_ctx, txt, img_c, 1);
+            auto ctrl_unified = ggml_concat(ctx->ggml_ctx, txt, control_ctx, 1);
+
+            std::vector<ggml_tensor*> main_hints;
+            main_hints.reserve(num_layers);
+
+            for (int i = 0; i < num_layers; i++) {
+                auto block = std::dynamic_pointer_cast<ZImageControlTransformerBlock>(blocks.at("control_layers." + std::to_string(i)));
+
+                auto out     = block->forward(ctx, ctrl_unified, pe, unified_c, t_emb);
+                ctrl_unified = out.second;
+                main_hints.push_back(ggml_ext_scale(ctx, out.first, strength));
+                sd::ggml_graph_cut::mark_graph_cut(ctrl_unified, group + ".layers." + std::to_string(i), "control");
+            }
+
+            return main_hints;
+        }
+    };
+
+    struct ControlNetRunner : public GGMLRunner {
+        ControlNet model;
+
+        ControlNetRunner(ggml_backend_t backend, const String2TensorStorage& weights, const std::shared_ptr<RunnerWeightManager>& manager)
+            : GGMLRunner(backend, manager), model(ControlNet::detect_config(weights), weights) {
+            model.init(params_ctx, weights, "");
+        }
+
+        std::string get_desc() override { return "z_image_controlnet"; }
+        void get_param_tensors(std::map<std::string, ggml_tensor*>& tensors) { model.get_param_tensors(tensors, ""); }
+        ggml_backend_t compute_backend() const { return runtime_backend; }
+        size_t extra_graph_size() const { return weight_adapter ? weight_adapter->get_extra_graph_size() : 0; }
+        void configure_branch(GGMLRunnerContext& ctx) const {
+            ctx.weight_adapter = weight_adapter;
+            ctx.attn_type      = attn_type;
+            ctx.linear_scale   = linear_scale;
+            ctx.attn_scale     = attn_scale;
+        }
+    };
+
+    struct GraphControl {
+        const ControlNet* model;
+        ggml_tensor* hint;
+        float strength;
+        const ControlNetRunner* runner = nullptr;
+    };
+
     class ZImageModel : public GGMLBlock {
     protected:
         ZImageConfig config;

@@ -1,5 +1,7 @@
 # Build from scratch
 
+CMake 3.16 or later is required.
+
 ## Get the Code
 
 ```shell
@@ -78,9 +80,15 @@ including `GGML_MAX_NAME`. For an upstream package, also set
 `SD_USE_UPSTREAM_GGML=ON` and point `SD_GGML_SOURCE_DIR` to its matching source
 tree for the compatibility layer's private headers.
 
-## WebP and WebM Support in Examples
+## WebP and WebM Support
 
-The example applications (`examples/cli` and `examples/server`) use `libwebp` to support WebP image I/O, and `examples/cli` can also use `libwebm` for `.webm` video output. Both are enabled by default. WebM output currently reuses `libwebp` to encode each frame as VP8 before muxing with `libwebm`.
+WebP and WebM support are enabled by default. The library links `libwebp`,
+`libwebpdemux`, the WebP muxer and `libwebm`. These codecs are shared by
+DGL, the CLI and the server. The built-in WebM reader handles independent VP8
+frames, including older files with PCM16 audio. The built-in writer produces
+silent VP8 WebM. WebM with audio uses FFmpeg with Opus. AVI supports PCM16 audio.
+See [DGL media input and output](dgl.md#media-input-and-output) for format and
+codec details.
 
 If you do not want WebP/WebM support, you can disable them at configure time:
 
@@ -97,6 +105,22 @@ mkdir build && cd build
 cmake .. -DSD_USE_SYSTEM_WEBP=ON -DSD_USE_SYSTEM_WEBM=ON
 cmake --build . --config Release
 ```
+
+## OpenSSL support
+
+`SD_OPENSSL` defaults to `ON`. CMake detects the OpenSSL 3 development libraries
+and enables DGL HTTPS downloads in `sd-cli` and `sd-server` when available.
+Install OpenSSL before configuring, or set `OPENSSL_ROOT_DIR` if it is in a
+custom location. If OpenSSL is unavailable, CMake warns and builds both
+executables with local model support. Use `-DSD_OPENSSL=OFF` to skip detection.
+
+Windows and macOS release builds use `-DSD_BUILD_BORINGSSL=ON` to fetch and
+statically link BoringSSL. This option needs CMake 3.22 or newer and applies when
+`SD_OPENSSL` is enabled. The macOS package includes both arm64 and x86_64.
+Linux release archives and container images link system OpenSSL 3 statically.
+Containers include the CA certificates used to verify HTTPS connections.
+To build locally against static OpenSSL 3, install the matching development
+libraries and configure with `-DOPENSSL_USE_STATIC_LIBS=TRUE`.
 
 ## Build (CPU only)
 
@@ -120,7 +144,7 @@ cmake --build . --config Release
 
 The sd.cpp SageAttention extension is included when using CUDA with patched
 GGML (`SD_USE_UPSTREAM_GGML=OFF`).
-See [SageAttention](sage_attention.md) for GPU requirements and `--sage-attn` usage.
+See [SageAttention](guides/sage_attention.md) for GPU requirements and `--attn-type sage|sage1|sage2|sage2++|sage3|int8` usage.
 
 This provides GPU acceleration using NVIDIA GPU. Make sure to have the CUDA toolkit installed. You can download it from your Linux distro's package manager (e.g. `apt install nvidia-cuda-toolkit`) or from here: [CUDA Toolkit](https://developer.nvidia.com/cuda-downloads). Recommended to have at least 4 GB of VRAM.
 
@@ -159,8 +183,13 @@ takes precedence. Non-CUDA builds do not require CUTLASS.
 
 ## Build with HipBLAS
 
-This provides GPU acceleration using AMD GPU. Make sure to have the ROCm toolkit installed.
-To build for another GPU architecture than installed in your system, set `$GFX_NAME` manually to the desired architecture (replace first command). This is also necessary if your GPU is not officially supported by ROCm, for example you have to set `$GFX_NAME` manually to `gfx1030` for consumer RDNA2 cards.
+Use `-DSD_HIPBLAS=ON` for AMD GPU acceleration through HIP and hipBLAS.
+With patched GGML, compatible RDNA3, RDNA3.5 and RDNA4 targets also include
+[SageAttention and INT8 attention](guides/sage_attention.md#hip).
+Install a compatible AMD GPU driver and the ROCm SDK, including the HIP compiler,
+hipBLAS, rocBLAS, and their development files. See
+[AMD's ROCm installation guide](https://rocm.docs.amd.com/en/latest/install/rocm.html)
+for supported GPUs, operating systems, and installation methods.
 
 When the hipBLASLt development package (version 1.0 or later) is available,
 CMake also enables INT8 GEMM tuning. The first run of an eligible matrix shape
@@ -210,6 +239,11 @@ cmake .. -DSD_METAL=ON
 cmake --build . --config Release
 ```
 
+The Metal backend uses its own kernels for IM2COL, which the VAE convolutions
+use, and for large F32 and F16 copies (CONT and casts) in place of ggml's
+Metal kernels. They produce the same values. Set `SD_METAL_IM2COL_DISABLE=1`
+or `SD_METAL_COPY_DISABLE=1` to use ggml's kernels for comparison.
+
 ## Build with Vulkan
 
 Install Vulkan SDK from https://www.lunarg.com/vulkan-sdk/.
@@ -224,6 +258,14 @@ mkdir build && cd build
 cmake .. -DSD_VULKAN=ON
 cmake --build . --config Release
 ```
+
+Native BF16 matrix multiplication requires a `glslc` that supports
+`GL_EXT_bfloat16` and a GPU driver that exposes BF16 cooperative matrices.
+The Linux x86-64 and Windows x64 release builds use Vulkan SDK 1.4.328.1.
+If CMake reports `GL_EXT_bfloat16 not supported by glslc`, use a fresh build
+directory and pass `-DVulkan_GLSLC_EXECUTABLE="$VULKAN_SDK/bin/glslc"` with
+the SDK environment set up. Check the selected GPU in `sd-cli --list-devices`
+for `bf16: 1`. Builds without native support can still load BF16 weights.
 
 ## Build with OpenCL (for Adreno GPU)
 
@@ -307,3 +349,107 @@ cmake .. -DSD_SYCL=ON -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx -DGGML_SY
 
 cmake --build . --config Release
 ```
+
+## Build tools and compiler cache
+
+The settings in this section can be combined with the backend options in
+this guide.
+
+### Ninja
+
+Install Ninja and make sure `ninja --version` works in your build terminal.
+For native Windows builds with MSVC or ROCm Clang, install Visual Studio
+2022 C++ build tools with the Windows SDK, CMake, and Ninja, then open an
+x64 **Developer PowerShell for VS 2022**.
+
+From the repository root, configure and build a Release version with:
+
+```shell
+cmake -S . -B build-ninja -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build-ninja --parallel 8
+```
+
+This builds the CPU backend by default. Add backend options such as
+`-DSD_CUDA=ON` or `-DSD_VULKAN=ON` to the configure command as needed.
+With MSVC, you can explicitly select the compiler by adding
+`-DCMAKE_C_COMPILER=cl.exe -DCMAKE_CXX_COMPILER=cl.exe`.
+Adjust `--parallel 8` for your available CPU and memory resources.
+
+Use a separate build directory when switching from another CMake generator,
+such as Visual Studio. With this Ninja generator, select the build type at
+configure time using `CMAKE_BUILD_TYPE`.
+
+### ccache (optional)
+
+Install [ccache](https://ccache.dev/download.html) and add it to `PATH`.
+Check that it is available and optionally set a cache size limit:
+
+```shell
+ccache --version
+ccache --max-size=20G
+```
+
+To cache C and C++ compilation, configure with compiler launchers:
+
+```shell
+cmake -S . -B build-ninja -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+cmake --build build-ninja --parallel 8
+ccache --show-stats
+```
+
+For CUDA builds, also add `-DSD_CUDA=ON` and
+`-DCMAKE_CUDA_COMPILER_LAUNCHER=ccache` to the configure command so CUDA
+compilation is cached as well. Keep any other backend or compiler options
+used for your build.
+
+These [compiler launcher settings](https://cmake.org/cmake/help/latest/prop_tgt/LANG_COMPILER_LAUNCHER.html)
+work with Ninja and Makefile generators. The Visual Studio generator does
+not use them.
+
+The first compilation populates the cache. After a successful build, you can
+check reuse by rebuilding the same configuration with the cache intact:
+
+```shell
+ccache --zero-stats
+cmake --build build-ninja --clean-first --parallel 8
+ccache --show-stats
+```
+
+Look for cache hits in the statistics. A normal incremental build with no
+changed files skips compilation and does not produce new cache hits.
+
+If ccache reports `Could not use precompiled header` for C++ compilations,
+add `-DSD_BUILD_PCH=OFF` to your configure command and check the cache again.
+
+### Precompiled header
+
+By default, the stable-diffusion C++ library precompiles the JSON header
+and the project `.hpp` headers in the library source list to speed up
+clean builds. Editing a header used by the PCH rebuilds the PCH and the
+C++ files that use it. To disable it, add `-DSD_BUILD_PCH=OFF` to your
+configure command. SYCL builds skip the PCH because oneAPI 2025.x cannot
+bundle it with `-fsycl`.
+
+To compare uncached clean builds, pass `-DGGML_CCACHE=OFF`,
+`-DCMAKE_C_COMPILER_LAUNCHER=`, and `-DCMAKE_CXX_COMPILER_LAUNCHER=` in both
+configure commands. For CUDA builds, also pass `-DCMAKE_CUDA_COMPILER_LAUNCHER=`.
+The empty values override any compiler launchers saved in a reused build
+directory.
+
+### MSVC compilation parallelism
+
+MSVC builds limit parallel C/C++ compilation within each project by default.
+For `n` logical processors, the limit is `n` when `n <= 2`, `n - 1` when
+`3 <= n <= 8`, and `n - 2` when `n > 8`. The default is calculated when the
+build directory is first configured with this setting. Override it with
+`-DSD_MSVC_MP_COUNT=4`, or pass `-USD_MSVC_MP_COUNT` to recalculate it.
+
+For Visual Studio builds, keep project-level parallelism at one to avoid
+multiplying the per-project limit:
+
+```shell
+cmake --build build --config Release --parallel 1
+```
+
+This setting controls MSVC's `/MP` option, not CUDA compiler parallelism or a
+hard CPU usage limit. For Ninja job limits, see [Ninja](#ninja).

@@ -499,15 +499,15 @@ struct SDAPIPreviewState {
 
 static SDAPIPreviewState g_preview;
 
-static void preview_callback(int step, int frame_count, sd_image_t* frames, bool is_noisy, void* data) {
-    (void)is_noisy;
-    (void)data;
-    if (frame_count <= 0 || frames == nullptr || frames[0].data == nullptr) {
+static void preview_progress(const sd_generation_progress_t* progress, void*) noexcept try {
+    if (strcmp(progress->stage, "sampling") != 0 || !progress->stage_data)
         return;
-    }
-
-    const sd_image_t& frame      = frames[0];
-    const sd_preview_info_t info = sd_get_preview_info();
+    const auto& sampling = *static_cast<const sd_sampling_progress_t*>(progress->stage_data);
+    if (sampling.denoised.frame_count == 0)
+        return;
+    const auto frame = tensor_image_view(sampling.denoised.frames[0]);
+    if (!frame.data)
+        return;
 
     auto image_bytes = encode_image_to_vector(EncodedImageFormat::JPEG,
                                               frame.data,
@@ -523,29 +523,36 @@ static void preview_callback(int step, int frame_count, sd_image_t* frames, bool
     std::string b64 = base64_encode(image_bytes);
     std::lock_guard<std::mutex> lock(g_preview.mutex);
     g_preview.b64    = std::move(b64);
-    g_preview.step   = static_cast<int>(std::min<int64_t>(step < 0 ? -static_cast<int64_t>(step) : step,
-                                                          std::max(0, info.total_steps)));
-    g_preview.total  = std::max(0, info.total_steps);
-    g_preview.job_no = std::max(0, info.sample_pass - 1);
+    g_preview.step   = static_cast<int>(progress->completed);
+    g_preview.total  = static_cast<int>(progress->total);
+    g_preview.job_no = sampling.sample_pass - 1;
+} catch (const std::exception& error) {
+    LOG_WARN("could not update preview: %s", error.what());
 }
 
 struct SDAPIPreviewGuard {
-    SDAPIPreviewGuard(const std::string& id_task, const sd_img_gen_params_t& params, const std::string& job_type, bool detailing = false) {
+    sd_ctx_t* ctx;
+
+    SDAPIPreviewGuard(sd_ctx_t* context, const std::string& id_task, const SDGenerationParams& params, const std::string& job_type, bool detailing = false)
+        : ctx(context) {
         std::lock_guard<std::mutex> lock(g_preview.mutex);
         g_preview.id_task  = id_task;
         g_preview.total    = 0;
         g_preview.job_type = job_type;
         g_preview.b64.clear();
-        g_preview.step   = 0;
-        g_preview.active = true;
+        g_preview.step = 0;
         // Each batch item has a base pass and, when enabled, a hires pass.
         g_preview.job_count = static_cast<int64_t>(std::max(1, params.batch_count)) * (params.hires.enabled ? 2 : 1) + (detailing ? 1 : 0);
         g_preview.job_no    = 0;
-        sd_set_preview_callback(preview_callback, PREVIEW_PROJ, 1, true, false, nullptr);
+        const sd_progress_options_t options{true, {"proj", 1, true, false}};
+        if (sd_ctx_set_progress_callback(ctx, preview_progress, nullptr, &options) != SD_STATUS_OK)
+            throw std::runtime_error(sd_get_last_error());
+        g_preview.active = true;
     }
 
     void begin_detailing() {
-        sd_set_preview_callback(nullptr, PREVIEW_NONE, 1, false, false, nullptr);
+        if (sd_ctx_set_progress_callback(ctx, nullptr, nullptr, nullptr) != SD_STATUS_OK)
+            throw std::runtime_error(sd_get_last_error());
         std::lock_guard<std::mutex> lock(g_preview.mutex);
         g_preview.job_type = "adetailer";
         g_preview.job_no   = static_cast<int>(g_preview.job_count - 1);
@@ -554,7 +561,8 @@ struct SDAPIPreviewGuard {
     }
 
     ~SDAPIPreviewGuard() {
-        sd_set_preview_callback(nullptr, PREVIEW_NONE, 1, false, false, nullptr);
+        if (sd_ctx_set_progress_callback(ctx, nullptr, nullptr, nullptr) != SD_STATUS_OK)
+            LOG_WARN("could not clear preview progress callback: %s", sd_get_last_error());
         std::lock_guard<std::mutex> lock(g_preview.mutex);
         g_preview.active = false;
         g_preview.b64.clear();
@@ -602,10 +610,8 @@ void register_sdapi_endpoints(httplib::Server& svr, ServerRuntime& rt) {
                 std::lock_guard<std::mutex> lock(*runtime->sd_ctx_mutex);
                 PromptImageCallbackGuard prompt_images(runtime->sd_ctx, request.gen_params);
                 const bool detailing = request.adetailer_enabled && !runtime->default_gen_params->ad_model_path.empty();
-                SDAPIPreviewGuard preview_guard(id_task, img_gen_params, img2img ? "img2img" : "txt2img", detailing);
-                sd_image_generation_result_t* generated = nullptr;
-                generate_image(runtime->sd_ctx, &img_gen_params, &generated);
-                results.adopt(generated, runtime->ctx_params->lora_model_dir);
+                SDAPIPreviewGuard preview_guard(runtime->sd_ctx, id_task, request.gen_params, img2img ? "img2img" : "txt2img", detailing);
+                generate_server_images(runtime->sd_ctx, request, results, error_message);
                 num_results = results.count();
                 if (detailing && !results.empty())
                     preview_guard.begin_detailing();
@@ -803,6 +809,50 @@ void register_sdapi_endpoints(httplib::Server& svr, ServerRuntime& rt) {
         r["samples_format"]      = "png";
         r["sd_model_checkpoint"] = model_path.stem().u8string();
         res.set_content(r.dump(), "application/json");
+    });
+
+    // A1111 clients (e.g. SDAI) fetch these during setup and abort on 404. sd-server has no
+    // equivalent concept, so they report "nothing available" in A1111's response shapes.
+    routes.get("/sdapi/v1/embeddings", [](const httplib::Request&, httplib::Response& res) {
+        json r;
+        r["loaded"]  = json::object();
+        r["skipped"] = json::object();
+        res.set_content(r.dump(), "application/json");
+    });
+
+    for (const char* path : {"/sdapi/v1/hypernetworks",
+                             "/sdapi/v1/sd-modules",
+                             "/sdapi/v1/extensions",
+                             "/sdapi/v1/script-info"}) {
+        routes.get(path, [](const httplib::Request&, httplib::Response& res) {
+            res.set_content(json::array().dump(), "application/json");
+        });
+    }
+
+    routes.get("/sdapi/v1/scripts", [](const httplib::Request&, httplib::Response& res) {
+        json r;
+        r["txt2img"] = json::array();
+        r["img2img"] = json::array();
+        res.set_content(r.dump(), "application/json");
+    });
+
+    // Server options are fixed at launch; accept and ignore updates so clients that save
+    // settings before generating keep working.
+    routes.post("/sdapi/v1/options", [](const httplib::Request&, httplib::Response& res) {
+        res.set_content(json::object().dump(), "application/json");
+    });
+
+    routes.post("/sdapi/v1/interrupt", [runtime](const httplib::Request&, httplib::Response& res) {
+        // Hold the preview lock through the cancel: the generation's preview guard clears
+        // `active` under this lock before sd_ctx_mutex is released, so the next queued
+        // generation cannot start (and be cancelled by mistake) between check and cancel.
+        // protect() holds runtime_mutex (shared) for this handler, so sd_ctx cannot be
+        // unloaded underneath us. sd_cancel_generation only stores an atomic flag.
+        std::lock_guard<std::mutex> lock(g_preview.mutex);
+        if (g_preview.active && runtime->sd_ctx) {
+            sd_cancel_generation(runtime->sd_ctx, SD_CANCEL_ALL);
+        }
+        res.set_content(json::object().dump(), "application/json");
     });
 
     routes.get("/sdapi/v1/progress", [](const httplib::Request& req, httplib::Response& res) {

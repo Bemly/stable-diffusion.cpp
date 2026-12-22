@@ -13,6 +13,7 @@ struct ModelRoot {
     std::filesystem::path path;
     std::string id;
     std::string label;
+    std::string script_path;
     bool primary = false;
 };
 
@@ -32,7 +33,9 @@ std::vector<std::filesystem::path> model_category_directories(const ModelRoot& r
 struct ServerModels {
     std::shared_mutex runtime_mutex;
     std::mutex catalog_mutex;
-    std::mutex status_mutex;
+    ServerFileAccess file_access;
+    std::optional<DGLModelSources> dgl_model_sources;
+    bool dgl_auto_download = false;
     SDCtxPtr context;
     SDContextParams base_context;
     SDGenerationParams base_defaults;

@@ -82,11 +82,22 @@ mutations still wait for the model context.
 
 ## Model management
 
-Model management is additive: existing generation request bodies, successful
-responses, job polling and cancellation remain unchanged. All three API families
-use the current loaded context. Starting with the existing model arguments
-preserves command-line preloading and its generation defaults; it does not
-require a recipe.
+All three API families share the server's execution context and its component
+cache. The command-line model supplies the initial configuration. When `--model`
+or `--diffusion-model` is set, the server probes the model family before
+listening and exits with an error if the probe fails. By default, model
+components load on demand. With `--eager-load`, the server loads the startup
+components before listening and exits if loading fails. Models selected by
+later requests still load when the worker processes the request.
+
+Native image and video jobs can select a recipe and component files in the
+request. Video requests with an explicit recipe require that recipe to declare
+`defaults.video_frames`. The worker probes the selected model family and checks
+that it supports the requested mode before applying the selection. A probe or
+mode check failure is reported on the job and preserves the current model.
+An applied selection remains the
+current model for later requests that omit `model`, including A1111 and OpenAI
+requests. Each native job reports loading and generation progress through the job API.
 
 Recipe defaults apply when a generation request omits the corresponding
 parameters. Image editing endpoints retain their existing input-image size
@@ -103,7 +114,7 @@ available during loading. Model lists are empty when no model is loaded;
 | Method | Endpoint | Response / behavior |
 | --- | --- | --- |
 | GET | `/sdcpp/v1/recipes` | `{recipes: [...], errors: [...]}` |
-| GET | `/sdcpp/v1/model-files` | `{files: [{id, name, category, root, relative_path}], errors: [...]}` |
+| GET | `/sdcpp/v1/model-files` | `{files: [{id, name, category, root, relative_path, path}], errors: [...]}` |
 | POST | `/sdcpp/v1/models/refresh` | Rescan recipes and files; return `{errors: [...]}` |
 | GET | `/sdcpp/v1/models/status` | Current state, recipe, selection, error, loading time and optional revision |
 | POST | `/sdcpp/v1/models/load` | Load the submitted recipe and selection; return status after completion. A load is a no-op returning the current status with `already_loaded: true` only when the state is ready and the fully resolved selection, the complete recipe object, and the resolved component paths all match the active model; a catalog refresh with modified recipe metadata or a retargeted model path therefore reloads even with an unchanged recipe ID and selection |
@@ -135,7 +146,9 @@ The display `name` omits the physical category directory (including aliases such
 as `Stable-diffusion`). Duplicate display paths use the full absolute file path,
 with the source directories before the filename and no hash suffix.
 `root` is an opaque source identifier, and
-`relative_path` is the file path beneath that root. Duplicate canonical files
+`relative_path` is the file path beneath that root. `path` joins the
+`--model-dir` value as configured with `relative_path`, so DGL scripts can load
+the file with it. Duplicate canonical files
 appear only once, using the first root that discovers them. Categories depend
 on directories, never on filename suffixes such as `.vae.safetensors`.
 
@@ -204,14 +217,14 @@ Default-enabled features are `img2img`, `mask_image`, `lora`, `vae_tiling`,
 | `clip_skip` | CLIP Skip |
 | `img2img`, `mask_image` | Image initialization/strength and masks |
 | `ref_images` | Reference image inputs |
-| `ref_videos` | Reference videos as frame arrays |
+| `ref_videos` | Reference videos as frame arrays or video files |
 | `ref_audios` | Standalone reference audio; runtime requires an Audio VAE or Audio Encoder |
 | `ref_video_audios` | Soundtracks paired with reference videos; runtime requires an Audio VAE |
 | `controlnet` | Control image and ControlNet strength |
 | `control_image` | Control image without a separate ControlNet (FLUX Canny/Depth) |
 | `ip_adapter` | IP-Adapter image and strength |
 | `init_image`, `end_image` | Video start/end frames |
-| `control_frames`, `vace` | Video control frames and VACE strength |
+| `control_frames`, `vace` | Video control frames or `control_video`, and VACE strength |
 | `high_noise` | High-noise pass, MoE boundary and high-noise LoRAs |
 | `lora`, `vae_tiling` | LoRA overrides and VAE tiling |
 | `cache`, `cache_unet`, `cache_dit` | Cache panel and architecture-specific algorithms |
@@ -232,16 +245,15 @@ each recipe. This is response-only metadata, like `source` and slot `categories`
 omit it when writing a user recipe file. The defaults are maintained by the
 server, not duplicated by the frontend.
 
-`GET /sdcpp/v1/capabilities` adds `generation_features` for the loaded context,
-derived from the active recipe and component availability without inferring
-features from model-family names. When no model is loaded, every feature is
-present and false. The UI can still preview a selected recipe using its
-`effective_features` before loading.
-Existing `features` / `features_by_mode` keys are retained and their model-specific
-values reflect these declarations. A loaded recipe is snapshotted: refreshing
-recipe files does not change the active context's capabilities until reloading.
-Command-line preloading uses the runtime-only all-features recipe instead of model-family inference
-and component paths; variant-specific recipe declarations are more precise.
+`GET /sdcpp/v1/capabilities` reports `generation_features` for the current model,
+along with its generation mode and defaults. With no configured model, those
+features are false.
+The UI uses the selected catalog recipe's `effective_features` and component
+selection for requests that specify `model`.
+High-noise steps and `moe_boundary` apply only when a high-noise stage is loaded.
+The shared scheduler and flow-shift aliases still apply to single-stage models.
+`vace_strength` applies only to VACE models.
+Actual control-frame inputs still require VACE.
 
 These declarations govern the Web UI and advertised capabilities, not API
 request validation. Existing generation APIs continue accepting their existing
@@ -481,7 +493,7 @@ Currently supported top-level request fields:
 | `n` | `integer` | Number of images |
 | `size` | `string` | Format `WIDTHxHEIGHT` |
 | `output_format` | `string` | `png`, `jpeg`, or `webp` |
-| `output_compression` | `integer` | Range is clamped to `0..100` |
+| `output_compression` | `integer` | Range is clamped to `0..100`; `webp` at 100 is lossless |
 
 Native extension fields:
 
@@ -524,9 +536,13 @@ Reference encoding then follows model presets and `ref_image_args`. To skip
 input geometry for references and disable resizing before VAE encoding, include
 this in `prompt`:
 
-```text
-edit this image <sd_cpp_extra_args>{"image_preprocess":"target=ref,mode=none","ref_image_args":"resize_before_vae=false"}</sd_cpp_extra_args>
-```
+Uploads are reference images by default. With a multipart `mask` or a
+`mask_image` in `sd_cpp_extra_args`, the first successfully decoded upload
+also serves as the `init_image` for inpainting. An explicit `init_image`
+takes precedence. Overriding `ref_images` changes only the references.
+
+Reference encoding follows the model defaults. Custom resizing, cropping and
+reference conditioning require a DGL program.
 
 Response fields:
 
@@ -804,8 +820,8 @@ Field types:
 the elapsed generation time in seconds, including output encoding and excluding
 queue time.
 
-`progress` is available independently of the preview setting, for both image
-and video jobs. Continue polling until `status` is terminal: a sampling pass
+`progress` is available independently of the preview setting for image, video,
+and local DGL jobs. Continue polling until `status` is terminal: a sampling pass
 can finish before decoding, ADetailer, or output encoding finishes.
 
 | Field | Type | Notes |
@@ -815,7 +831,8 @@ can finish before decoding, ADetailer, or output encoding finishes.
 | `progress.pass` | `integer` | Sampling pass number within the job; zero before sampling |
 | `progress.completed` | `integer \| null` | Completed units in the current stage/pass |
 | `progress.total` | `integer \| null` | Actual total units, or null when unknown |
-| `progress.unit` | `string \| null` | `steps` for sampling, `images` for image output encoding; null when uncounted |
+| `progress.unit` | `string \| null` | `steps` for sampling, `images` for image output encoding, `bytes` for model downloads; null when uncounted |
+| `progress.rate` | `number \| null` | Smoothed download speed in bytes per second while `unit` is `bytes`. It excludes bytes reused from checkpoints and is null before the first measurement, when no data has arrived for 3 seconds, and for other stages. |
 | `progress.stage_elapsed_ms` | `integer` | Elapsed time in the current stage/detail/pass |
 | `progress.elapsed_ms` | `integer` | Job execution time, excluding queue time; zero before execution |
 
@@ -872,7 +889,10 @@ The preview is updated in place as sampling progresses; poll `GET /sdcpp/v1/jobs
 
 #### `GET /sdcpp/v1/capabilities`
 
-Returns frontend-friendly capability metadata.
+Returns frontend-friendly capability metadata. HTTP 200 means the server can
+answer requests, even if no model is configured. With a command-line model
+and `--eager-load`, this endpoint becomes reachable after startup loading
+finishes. It does not report weight residency or guarantee a warm first inference.
 
 The mode-aware fields are the primary interface. The top-level compatibility fields are deprecated mirrors kept for older clients.
 
@@ -895,6 +915,8 @@ Top-level fields:
 | `upscalers` | `array<object>` | Available highres upscalers, built-in and model-backed |
 | `upscale` | `boolean` | Whether a compatible RGB ESRGAN model is available for `POST /sdcpp/v1/upscale` |
 | `preview_modes` | `array<string>` | Available preview modes, e.g. `["none", "proj", "tae", "vae"]` |
+| `media_view` | `boolean` | Whether the media view endpoint is enabled |
+| `media_output` | `object`, optional | Configured output directory spellings in `paths` for matching DGL paths in the editor. `case_insensitive` is `true` on Windows. Omitted for the default directory or when media view is disabled. |
 | `limits` | `object` | Shared queue and size limits |
 
 `model`
@@ -1024,6 +1046,8 @@ LTX and Wan preserve causal state between temporal tiles. Hunyuan Video and TAEH
 
 `vid_gen`-specific default fields:
 
+High-noise defaults are included when the configured model has a high-noise stage.
+
 | Field | Type |
 | --- | --- |
 | `video_frames` | `integer` |
@@ -1032,19 +1056,9 @@ LTX and Wan preserve causal state between temporal tiles. Hunyuan Video and TAEH
 | `moe_boundary` | `number` |
 | `vace_strength` | `number` |
 | `high_noise_sample_params` | `object` |
-| `high_noise_sample_params.scheduler` | `string` |
-| `high_noise_sample_params.sample_method` | `string` |
-| `high_noise_sample_params.sample_steps` | `integer` |
-| `high_noise_sample_params.eta` | `number \| null` |
-| `high_noise_sample_params.shifted_timestep` | `integer` |
+| `high_noise_sample_params.scheduler` | `string \| null` |
+| `high_noise_sample_params.sample_steps` | `integer \| null` |
 | `high_noise_sample_params.flow_shift` | `number \| null` |
-| `high_noise_sample_params.guidance.txt_cfg` | `number` |
-| `high_noise_sample_params.guidance.img_cfg` | `number \| null` |
-| `high_noise_sample_params.guidance.distilled_guidance` | `number` |
-| `high_noise_sample_params.guidance.slg.layers` | `array<integer>` |
-| `high_noise_sample_params.guidance.slg.layer_start` | `number` |
-| `high_noise_sample_params.guidance.slg.layer_end` | `number` |
-| `high_noise_sample_params.guidance.slg.scale` | `number` |
 
 Fields returned in `features_by_mode.img_gen`:
 
@@ -1160,11 +1174,12 @@ Notes:
 
 #### `POST /sdcpp/v1/jobs/{id}/cancel`
 
-Cancels a queued job immediately, or requests interruption of a generating image or
-video job. A generating job returns `200 OK` with `cancel_requested: true` and
-remains `generating` until execution stops at a cancellation checkpoint. Continue
-polling until its status becomes `cancelled`. Cancelled jobs have no result.
-Repeated cancellation requests are safe; terminal jobs are returned unchanged.
+Cancels a queued image, video, or DGL job immediately, or requests interruption
+if it is already running. No request body is required. A running job returns
+`200 OK` with `cancel_requested: true` and remains `generating` until it reaches
+a cancellation checkpoint. Poll `GET /sdcpp/v1/jobs/{id}` for the final status.
+Cancelled jobs have no result. Repeated cancellation requests are safe and
+return the current status of terminal jobs.
 
 Typical status codes:
 
@@ -1354,7 +1369,7 @@ Sampling fields:
 | --- | --- |
 | `sample_params.scheduler` | `string` |
 | `sample_params.sample_method` | `string` |
-| `sample_params.sample_steps` | `integer` |
+| `sample_params.sample_steps` | `integer \| null` |
 | `sample_params.eta` | `number` |
 | `sample_params.shifted_timestep` | `integer` |
 | `sample_params.custom_sigmas` | `array<number>` |
@@ -1366,6 +1381,10 @@ Sampling fields:
 | `sample_params.guidance.slg.layer_start` | `number` |
 | `sample_params.guidance.slg.layer_end` | `number` |
 | `sample_params.guidance.slg.scale` | `number` |
+
+An explicit `null` for `sample_params.sample_steps` clears the inherited step
+setting. When custom sigmas are active, their count minus one sets the number of
+steps in the schedule.
 
 Other native fields:
 
@@ -1403,6 +1422,8 @@ HTTP-only output fields:
 | --- | --- |
 | `output_format` | `string` |
 | `output_compression` | `integer` |
+
+`webp` at `output_compression` 100, the default, is encoded losslessly; lower values give lossy WebP. `png` is always lossless and `jpeg` always lossy.
 
 ### Optional Field Handling
 
@@ -1536,7 +1557,7 @@ Compared with `img_gen`, the `vid_gen` request body:
 - `vid_gen` is a single video sequence job, so `batch_count` is not part of the request schema
 - `mask_image`, `control_image`, `control_strength`, `ip_adapter_image`, `ip_adapter_strength`, and `embed_image_metadata` are not part of the request schema
 - `ref_images` is accepted for MiniMax-H3 Ref2VA conditioning; other video model families currently ignore it
-- `vid_gen` adds `end_image`, `control_frames`, `high_noise_sample_params`, `video_frames`, `fps`, `ref_image_args`, `moe_boundary`, and `vace_strength`
+- `vid_gen` adds `end_image`, `control_frames`, `control_video`, `high_noise_sample_params`, `video_frames`, `fps`, `moe_boundary`, and `vace_strength`
 
 Example:
 
@@ -1565,40 +1586,17 @@ Example:
     "sample_method": "euler",
     "sample_steps": 28,
     "eta": 1.0,
-    "shifted_timestep": 0,
     "custom_sigmas": [],
     "flow_shift": 0.0,
     "guidance": {
       "txt_cfg": 7.0,
       "img_cfg": 7.0,
-      "distilled_guidance": 3.5,
-      "slg": {
-        "layers": [7, 8, 9],
-        "layer_start": 0.01,
-        "layer_end": 0.2,
-        "scale": 0.0
-      }
+      "distilled_guidance": 3.5
     }
   },
 
   "high_noise_sample_params": {
-    "scheduler": "discrete",
-    "sample_method": "euler",
-    "sample_steps": -1,
-    "eta": 1.0,
-    "shifted_timestep": 0,
-    "flow_shift": 0.0,
-    "guidance": {
-      "txt_cfg": 7.0,
-      "img_cfg": 7.0,
-      "distilled_guidance": 3.5,
-      "slg": {
-        "layers": [7, 8, 9],
-        "layer_start": 0.01,
-        "layer_end": 0.2,
-        "scale": 0.0
-      }
-    }
+    "sample_steps": -1
   },
 
   "lora": [],
@@ -1664,6 +1662,26 @@ Frame ordering rules:
 - `control_frames[]` order is the conditioning frame order
 - `control_frames[]` is preserved in request order
 
+### Video File Inputs
+
+`control_video` and each item of `ref_videos` can be a video file instead of
+frames: a raw base64 string or a data URL such as `data:video/webm;base64,...`.
+The server reads the same formats as `video::load`: AVI with RGB or MJPEG
+frames, animated WebP, and WebM whose VP8 frames are all keyframes, plus formats
+such as H.264 MP4 through the
+[FFmpeg fallback](../../docs/dgl.md#ffmpeg-fallback) when it is available.
+
+- `control_video` is sampled at `fps` (default 16) and keeps at most the
+  frame count the model generates for `video_frames` (default 6) after its
+  alignment; Wan, for example, aligns 6 to 9. It replaces `control_frames`,
+  which is then not read.
+- A `ref_videos` file is sampled at 24 fps. Its soundtrack is used when
+  `ref_video_audios` has no entry at the same index. A soundtrack the built-in
+  readers do not support, such as MP3 in an AVI, needs FFmpeg and otherwise
+  fails the request. A WAV in `ref_video_audios` at that index is used instead,
+  and the file's soundtrack is not decoded.
+- A file that cannot be decoded fails the request.
+
 If omitted or null:
 
 - single-image fields map to an empty `sd_image_t`
@@ -1698,6 +1716,8 @@ Image and frame fields:
 | `end_image` | `string \| null` |
 | `ref_images` | `array<string>` |
 | `control_frames` | `array<string>` |
+| `control_video` | `string \| null` |
+| `ref_videos` | `array<array<string> \| string>` |
 
 LoRA fields:
 
@@ -1715,34 +1735,29 @@ Sampling fields:
 | `sample_params.sample_method` | `string` |
 | `sample_params.sample_steps` | `integer` |
 | `sample_params.eta` | `number` |
-| `sample_params.shifted_timestep` | `integer` |
 | `sample_params.custom_sigmas` | `array<number>` |
 | `sample_params.flow_shift` | `number` |
 | `sample_params.guidance.txt_cfg` | `number` |
 | `sample_params.guidance.img_cfg` | `number` |
 | `sample_params.guidance.distilled_guidance` | `number` |
-| `sample_params.guidance.slg.layers` | `array<integer>` |
-| `sample_params.guidance.slg.layer_start` | `number` |
-| `sample_params.guidance.slg.layer_end` | `number` |
-| `sample_params.guidance.slg.scale` | `number` |
 
 High-noise sampling fields:
+
+The two native video stages share the scheduler, flow shift, sampler, eta and
+guidance. `high_noise_sample_params.scheduler` and `.flow_shift` are accepted
+as aliases for the shared settings. A corresponding `sample_params` field takes
+precedence. Request aliases override inherited startup and recipe values, and
+`null` clears the inherited shared setting.
+
+The server accepts legacy `high_noise_sample_params.sample_method`, `.eta` and
+`.guidance` fields for compatibility. Set these shared values in `sample_params`.
+Independent stage settings and timestep shifting require an explicit DGL workflow.
 
 | Field | Type |
 | --- | --- |
 | `high_noise_sample_params.scheduler` | `string` |
-| `high_noise_sample_params.sample_method` | `string` |
 | `high_noise_sample_params.sample_steps` | `integer` |
-| `high_noise_sample_params.eta` | `number` |
-| `high_noise_sample_params.shifted_timestep` | `integer` |
 | `high_noise_sample_params.flow_shift` | `number` |
-| `high_noise_sample_params.guidance.txt_cfg` | `number` |
-| `high_noise_sample_params.guidance.img_cfg` | `number` |
-| `high_noise_sample_params.guidance.distilled_guidance` | `number` |
-| `high_noise_sample_params.guidance.slg.layers` | `array<integer>` |
-| `high_noise_sample_params.guidance.slg.layer_start` | `number` |
-| `high_noise_sample_params.guidance.slg.layer_end` | `number` |
-| `high_noise_sample_params.guidance.slg.scale` | `number` |
 
 Other native fields:
 
@@ -1777,13 +1792,15 @@ Allowed `output_format` values:
 - `webm`
 - `webp`
 - `avi`
+- `mp4` with FFmpeg
 
 Output format behavior:
 
-- `output_format` defaults to `webm`
+- `output_format` defaults to the first available video format
 - `webp` means animated WebP
 - `avi` means MJPG AVI
-- `webm` requires the server to be built with WebM support; otherwise the request returns `400`
+- `webm` uses built-in WebM support when available and otherwise requires FFmpeg
+- `mp4` uses FFmpeg and returns fragmented H.264/AAC MP4
 
 ### Result Payload
 
@@ -1804,6 +1821,7 @@ Expected MIME types:
 | `webm` | `video/webm` |
 | `webp` | `image/webp` |
 | `avi` | `video/x-msvideo` |
+| `mp4` | `video/mp4` |
 
 ### Optional Field Handling
 
@@ -1817,10 +1835,7 @@ When omitted, backend defaults apply to these fields:
 - `sample_params.flow_shift`
 - `sample_params.guidance.img_cfg`
 - `high_noise_sample_params.scheduler`
-- `high_noise_sample_params.sample_method`
-- `high_noise_sample_params.eta`
 - `high_noise_sample_params.flow_shift`
-- `high_noise_sample_params.guidance.img_cfg`
 
 `high_noise_sample_params` may also be omitted entirely.
 
@@ -1923,6 +1938,246 @@ Example cancelled job:
 - `400 Bad Request` for an empty body, unsupported model mode, invalid JSON, invalid generation parameters, or an unsupported output format
 - `429 Too Many Requests` when the job queue is full
 - `500 Internal Server Error` for unexpected server exceptions during submission
+
+## Media view
+
+`GET /sdcpp/v1/view?root=assets&path=reference.png` serves an image or video
+over the configured listener. `root` selects `input` or `assets` in the
+server's working directory, or `output` for the directory selected by
+`--output-dir` (`output/` in the working directory by default). `path` is a
+slash-separated relative path within the selected directory. Supported formats
+are PNG, JPEG, GIF, WebP, WebM, MP4, AVI, WAV, MP3, FLAC, and Ogg. The endpoint supports HTTP byte
+ranges and sends `Cache-Control: no-store`.
+
+The server returns `403` when access is denied or the server was started with
+`--no-media-view`. Unavailable paths, links, and unsupported files return
+`404`.
+
+`GET /sdcpp/v1/media-files` lists media files under `input/` and `assets/` in
+the server's working directory, up to 10,000 files. Links are skipped. Each
+entry in `files` has `root` (`input` or `assets`), a slash-separated `path`, and
+`kind` (`image`, `video`, or `audio`). The endpoint returns `403` when media
+view is disabled.
+
+### Upload media to the input directory
+
+`POST /sdcpp/v1/media/upload?name=photo.png` stores a raw image, video, or
+audio file sent with `Content-Type: application/octet-stream` in
+`input/web-uploads/` in the server's working directory. `name` must end in a
+supported media extension, and the file header must match that format, using
+the same check as `/sdcpp/v1/view`. Only the header is checked, so an upload
+that passes is not guaranteed to decode. Uploads are limited to 256 MiB. The
+server refuses to write through links: it returns `500` if `input` or
+`input/web-uploads` is a link.
+
+The stored name is the sanitized original name followed by a hash of the
+content. Uploading the same bytes again reuses the stored file after comparing
+its content. The response is `201` for
+a new file and `200` for an existing one, with `root` (`input`), `path` (for
+example `web-uploads/photo-3f2a9c01b7d4.png`), and `kind` (`image`, `video`,
+or `audio`). `root/path` can be used directly as a DGL media path. The
+endpoint returns `403` when media view is disabled, `413` for files over the
+limit, and `415` when the file header does not match the extension.
+
+### Read a DGL source from media
+
+`POST /sdcpp/v1/media/metadata` accepts a raw image or video with
+`Content-Type: application/octet-stream`.
+`GET /sdcpp/v1/media/metadata?root=output&path=result.png` applies the same
+inspection to a file accessible through media view. Both are limited to
+256 MiB.
+
+Both requests read the embedded script without parsing or running it. A
+detected script returns `{ "status": "found", "source": "..." }`. The other
+statuses are `missing`, `unsupported`, and `invalid`. Malformed media
+containers return HTTP 422.
+
+## DGL editor API
+
+These endpoints follow the server's access rules and `--listen-ip`. The server
+stores personal scripts in `./dgl` in the working directory unless `--dgl-dir`
+is set. Built-in templates are embedded in the server and available through the
+read endpoints below.
+
+| Method and path | Request or response |
+| --- | --- |
+| GET /sdcpp/v1/dgl/scripts | Returns `directory` and `scripts`, an array of relative paths to scripts in the workspace and its subdirectories. |
+| GET /sdcpp/v1/dgl/script?name=wan%2Fexample.dgl | Returns the script as `source`. |
+| POST /sdcpp/v1/dgl/script | Saves UTF-8 `source` at the relative path `name`, creating missing directories. Pass `previous_source` to update an existing script. A conflict returns HTTP 409. |
+| GET /sdcpp/v1/dgl/templates | Returns `templates`, an array of IDs such as `sd/sd1-5-txt2img.dgl`. |
+| GET /sdcpp/v1/dgl/template?id=sd%2Fsd1-5-txt2img.dgl | Returns the template as `source`. An unknown ID returns HTTP 404. |
+| POST /sdcpp/v1/dgl/jobs | Queues the source with optional named inputs and preview settings. Returns a job ID and `poll_url` with HTTP 202. |
+| POST /sdcpp/v1/dgl/models/check | Reports each `# model-source:` declaration in `source` without network access. See [Model file downloads](#model-file-downloads). |
+| POST /sdcpp/v1/dgl/downloads | Queues a download of missing declared model files. Returns a `dgl_download` job ID and `poll_url` with HTTP 202. |
+| GET /sdcpp/v1/jobs/{id} | Returns job status and progress, plus any error or result with tensor descriptions and inline encoded media |
+| POST /sdcpp/v1/jobs/{id}/cancel | Cancels a queued job or requests cancellation of a running job |
+
+Script paths use `/` between folders and end in `.dgl`. The server lists and
+opens files within `--dgl-dir` and skips symbolic links and junctions inside it.
+
+To queue a job, send an `application/json` body with the `source` string and an
+optional `inputs` object. Supply one entry for each parameter in `fn main(...)`
+and use the parameter name as the key. Each entry is an object with `type` and `value`.
+For a script without parameters, omit `inputs` or pass an empty object.
+
+- For `"type": "string"`, `value` is a JSON string. It can be empty and
+  must not contain NUL.
+- For `"type": "bytes"`, `value` is a standard Base64 string with padding
+  where required. The script can decode uploaded media with `image::decode`,
+  `audio::decode`, or `video::decode`.
+
+This request decodes an uploaded PNG and uses a string input to select the
+output format.
+
+```json
+{
+  "source": "fn main(ref, format) { return image::encode(image::decode(ref), format = format) }",
+  "inputs": {
+    "ref": {
+      "type": "bytes",
+      "value": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
+    },
+    "format": {"type": "string", "value": "png"}
+  }
+}
+```
+
+Set the optional `preview` field to `proj`, `tae` or `vae` to receive
+intermediate images in the job's `preview` object while the script samples. The
+default is `none`. `preview_interval` follows the
+[preview interval semantics](#preview-interval-semantics). The `tae` and `vae`
+modes use the decoder that the script supplies with
+[`preview(decoder=...)`](../../docs/dgl.md#sampling-previews), and fall back to
+`proj` without one.
+
+Invalid source, missing or unknown input names, invalid input objects,
+incompatible input types, malformed Base64, and invalid preview settings return
+HTTP 400 before the job is queued. Errors while running the script, such as
+invalid image data inside a valid Base64 input, appear in the job status.
+
+Failed jobs report `error.code` and `error.message`. When execution reports
+`out_of_memory`, the message includes the memory failure details available
+from the runtime.
+
+Scripts share the component cache and execution settings used for generation.
+With `--autodl on`, API-key-authenticated DGL jobs and loopback jobs with a
+same-origin `Origin` header can download missing declared models. Files
+download one at a time. The job reports `progress.stage = "downloading"` with
+byte progress for the current file, including bytes reused from checkpoints.
+Its detail shows the file name, prefixed with the file's position, such as
+`2/3: name`, when several files are pending. A job whose declared file another
+pending download expects with a different `sha256` is rejected with HTTP 409.
+Model reads are restricted to the configured model directories. Script writes
+are restricted to `--output-dir`, which defaults to `output/` in the server's
+working directory.
+
+### Model file downloads
+
+The Web UI uses these endpoints to offer a download button for missing model
+files declared by [`# model-source:`](../../docs/dgl.md#model-sources). They
+work without `--autodl`, which only controls downloads at the start of a DGL job.
+
+`POST /sdcpp/v1/dgl/models/check` takes an `application/json` body with the
+`source` string. It does not access the network:
+
+```json
+{
+  "download_allowed": true,
+  "models": [
+    {
+      "path": "models/vae/minimax_h3_audio_vae_fp32.safetensors",
+      "url": "https://huggingface.co/...",
+      "line": 5,
+      "state": "missing"
+    }
+  ]
+}
+```
+
+| `state` | Meaning |
+| --- | --- |
+| `present` | The file exists. |
+| `missing` | The file is absent and can be downloaded. |
+| `no_digest` | The file is absent, and the declaration has no `sha256`, so the server will not download it. |
+| `blocked` | The file cannot be downloaded: it is outside the server's model directories, or its host or target directory is not allowed. `reason` explains why. Existence is not reported for paths outside the model directories. |
+
+`download_allowed` is `true` for requests authenticated with a server API key
+and for loopback requests that send a same-origin `Origin` header, on a server
+built with [OpenSSL support](../../docs/build.md#openssl-support). Otherwise
+`download_reason` explains why. A malformed declaration returns HTTP 400.
+
+`POST /sdcpp/v1/dgl/downloads` takes `source` and an optional non-empty `paths`
+array of declared paths. Without `paths`, it downloads every `missing` file. The server
+downloads only declared files and applies the host, digest and directory checks
+from [DGL model downloads](README.md#dgl-model-downloads). Downloads run on their
+own queue and do not wait for generation jobs. A request that matches a queued or
+running download returns that job instead of queuing another one, including
+after the job has finished some of its files. Downloads and
+DGL jobs with automatic downloads transfer one file at a time, and each file
+uses up to `--download-threads` connections, so that limit applies to the whole
+server. Queued requests can include several files, which download in order. A
+request waits while another one transfers, and it skips files that the other
+request finished. The server reserves each selected file and its `sha256` when it
+queues the request. Until the request ends, a download or an automatic-download
+DGL job that expects a different `sha256` for the same file is rejected with
+HTTP 409. After a download, the server refreshes the model file catalog.
+
+| Status | Meaning |
+| --- | --- |
+| `202 Accepted` | The response is the download job. Poll `poll_url` and cancel it with the job cancellation endpoint. |
+| `400 Bad Request` | The source is invalid, `paths` is empty, or a requested path is undeclared, `no_digest` or `blocked`. |
+| `403 Forbidden` | The request is not allowed to download. |
+| `501 Not Implemented` | The server was built without HTTPS download support. |
+| `409 Conflict` | No selected file is missing, or a pending download expects a different `sha256` for a selected file. |
+| `429 Too Many Requests` | The job queue is full. |
+
+The job reports `progress.stage = "downloading"` with byte progress for the
+current file and `progress.rate`. The detail has the same format as in DGL
+jobs. On success,
+`result.paths` lists the requested paths. A failed download reports
+`error.code = "download_failed"`.
+
+Cancellation returns the current job status with HTTP 200. A queued job
+becomes `cancelled` immediately. A running job sets the `cancel_requested`
+flag. Poll the status endpoint until it reports `cancelled`. Execution stops
+at a DGL cancellation check, so an operation currently running may have to
+finish first. A terminal job returns its current status.
+
+### Encoded DGL results
+
+The existing job result has `type`, `outputs` and `media`. `outputs` retains
+the flat tensor descriptions. `media` recognizes a root `{data, mime_type}`
+dict or such dicts in the root's named fields. `data` must be DGL `bytes`, and
+the supported MIME types are `image/png`, `image/jpeg`, `image/webp`,
+`video/webm`, `video/x-msvideo`, `video/mp4`, `audio/wav`, `audio/flac`,
+`audio/mpeg` and `audio/mp4`.
+Bare bytes, U8 tensors and more deeply nested dicts are not inferred as media.
+The name of a root media dict is `result`.
+
+```json
+{
+  "type": "dict",
+  "outputs": [],
+  "media": [
+    {"name": "cover", "mime_type": "image/png", "b64_json": "..."},
+    {"name": "clip", "mime_type": "video/webm", "b64_json": "..."}
+  ]
+}
+```
+
+The script encodes media once. After execution releases the generation lock,
+the server converts returned bytes to Base64 once, before publishing
+`completed`. Polling returns the stored metadata and inline Base64 media.
+An image or video with embedded DGL source also includes
+`dgl: { source }` on its media item.
+
+Inline media share a 64 MiB raw-byte budget per job. An item that exceeds the
+remaining budget has no `b64_json`; it instead contains
+`error: {code: "inline_too_large", message: "..."}`. Other media and tensor
+outputs remain available, and any file already written by `media::save`
+remains intact. Encoder failures fail the script through the ordinary DGL
+execution error path. AVI supports PCM16 audio. FFmpeg supports H.264/AAC
+MP4 and VP9/Opus WebM. See [DGL media input and output](../../docs/dgl.md#media-input-and-output).
 
 ## Actual generation parameters
 
