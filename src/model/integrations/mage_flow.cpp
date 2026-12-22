@@ -11,6 +11,7 @@ static bool build_mage_flow(const sd::model_builders::Context& ctx, const Tokeni
     result.conditioner             = std::make_shared<LLMEmbedder>(ctx.backends.runtime_backend(SDBackendModule::TE),
                                                                    tensor_storage_map,
                                                                    version,
+                                                                   "",
                                                                    true,
                                                                    weight_manager,
                                                                    tokenizers);

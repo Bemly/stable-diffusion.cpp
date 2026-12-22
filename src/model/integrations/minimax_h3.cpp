@@ -11,6 +11,7 @@ static bool build_minimax_h3(const sd::model_builders::Context& ctx, const Token
     result.conditioner             = std::make_shared<LLMEmbedder>(ctx.backends.runtime_backend(SDBackendModule::TE),
                                                                    tensor_storage_map,
                                                                    version,
+                                                                   "",
                                                                    true,
                                                                    weight_manager,
                                                                    tokenizers);

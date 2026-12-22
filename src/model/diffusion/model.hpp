@@ -8,7 +8,6 @@
 #include "core/ggml_runner.h"
 #include "core/tensor_ggml.hpp"
 #include "model/common/rope_circular.hpp"
-#include "model/diffusion/minimax_h3_reference.hpp"
 #include "model_manager.h"
 
 enum class RefImageResizeMode {
@@ -147,7 +146,6 @@ struct MiniMaxH3DiffusionExtra {
     float video_sigma_shift                                       = 12.f;
     float audio_sigma_shift                                       = 3.f;
     float video_sigma_next                                        = NAN;
-    uint64_t prefix_id                                            = 0;
 };
 
 struct MiniT2IDiffusionExtra {

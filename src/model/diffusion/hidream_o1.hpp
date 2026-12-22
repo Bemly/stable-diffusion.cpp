@@ -10,13 +10,11 @@
 #include <utility>
 #include <vector>
 
-#include "conditioning/conditioner.h"
-#include "conditioning/prompt_templates.h"
+#include "conditioning/conditioner.hpp"
 #include "core/util.h"
 #include "model/diffusion/dit.hpp"
 #include "model/diffusion/model.hpp"
 #include "model/te/llm.hpp"
-#include "tokenizers/tokenizer_config.h"
 
 namespace HiDreamO1 {
     constexpr int HIDREAM_O1_GRAPH_SIZE = 32768;
@@ -498,8 +496,8 @@ namespace HiDreamO1 {
             vision_runner->set_max_graph_vram_bytes(max_graph_vram_bytes);
         }
 
-        void for_each_runner(const std::function<void(GGMLRunner&)>& visit) override {
-            visit(*vision_runner);
+        void set_flash_attention_enabled(bool enabled) override {
+            vision_runner->set_flash_attention_enabled(enabled);
         }
 
         void set_scale_overrides(float linear_scale, float attn_scale) override {

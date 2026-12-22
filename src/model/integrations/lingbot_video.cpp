@@ -18,6 +18,7 @@ static bool build_lingbot_video(const sd::model_builders::Context& ctx, const To
     result.conditioner = std::make_shared<LLMEmbedder>(ctx.backends.runtime_backend(SDBackendModule::TE),
                                                        tensor_storage_map,
                                                        version,
+                                                       "",
                                                        enable_vision,
                                                        weight_manager,
                                                        tokenizers);

@@ -2,7 +2,6 @@
 #define __MEDIA_IO_H__
 
 #include <cstdint>
-#include <optional>
 #include <string>
 #include <vector>
 
@@ -16,14 +15,6 @@ enum class EncodedImageFormat {
 };
 
 EncodedImageFormat encoded_image_format_from_path(const std::string& path);
-inline sd_dgl_input_t media_path_input(const char* path) {
-    sd_dgl_input_t input{};
-    input.name         = "path";
-    input.kind         = SD_DGL_INPUT_STRING;
-    input.value.string = path;
-    return input;
-}
-std::vector<std::string> media_output_formats(const char* kind);
 
 // parameters is the core sdcpp.generation/v1 JSON; empty disables both metadata formats.
 std::vector<uint8_t> encode_image_to_vector(EncodedImageFormat format,
@@ -59,7 +50,7 @@ bool load_sd_image_from_file(sd_image_t* image,
                              int expected_channel = 3);
 
 uint8_t* load_image_from_memory(const char* image_bytes,
-                                size_t size,
+                                int len,
                                 int& width,
                                 int& height,
                                 int& out_channel,
@@ -130,13 +121,13 @@ bool write_wav_to_file(const std::string& path,
                        uint32_t channels,
                        uint32_t sample_rate);
 
-bool load_audio_from_file(const std::string& path,
+bool load_wav_from_file(const std::string& path,
                         std::vector<float>& interleaved_samples,
                         uint32_t& sample_rate,
                         uint32_t& channels);
 
-/** Decodes audio into interleaved samples. */
-bool load_audio_from_memory(const uint8_t* data,
+/** Decodes a WAV buffer (PCM 8/16/24/32 or IEEE float 32/64) into interleaved samples. */
+bool load_wav_from_memory(const uint8_t* data,
                           size_t size,
                           std::vector<float>& interleaved_samples,
                           uint32_t& sample_rate,

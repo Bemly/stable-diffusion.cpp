@@ -450,22 +450,14 @@ SDVersion ModelLoader::get_sd_version() const {
         return VERSION_FIBO2;
     }
 
-    if (tensor_storage_map.count("model.diffusion_model.emb_in.image.weight") &&
-        (tensor_storage_map.count("model.diffusion_model.txt_mode_blocks.0.q_proj.weight") ||
-         tensor_storage_map.count("model.diffusion_model.single_blocks.0.qkv.weight") ||
-         tensor_storage_map.count("model.diffusion_model.single_transformer_blocks.0.qkv.weight"))) {
+    if (tensor_storage_map.find("model.diffusion_model.emb_in.image.weight") != tensor_storage_map.end() &&
+        tensor_storage_map.find("model.diffusion_model.txt_mode_blocks.0.q_proj.weight") != tensor_storage_map.end()) {
         return VERSION_FLUX3;
     }
 
     if (tensor_storage_map.count("model.diffusion_model.video_embedder.weight") &&
         tensor_storage_map.count("model.diffusion_model.shared_block_modulation.weight")) {
         return VERSION_MOSS_IMAGE;
-    }
-
-    if (tensor_storage_map.count("model.diffusion_model.transformer_blocks.3.img_mlp.experts.gate_up_proj") &&
-        tensor_storage_map.count("model.diffusion_model.img_in.weight") &&
-        tensor_storage_map.count("model.diffusion_model.time_text_embed.timestep_embedder.linear_1.weight")) {
-        return VERSION_NUCLEUS_IMAGE;
     }
 
     bool has_multiple_encoders = false;
@@ -485,13 +477,6 @@ SDVersion ModelLoader::get_sd_version() const {
     bool has_attn_1024               = false;
     bool has_distilled_guidance      = false;
     bool has_sdxl_add_embedding      = false;
-
-    for (const std::string prefix : {"", "model.diffusion_model.", "diffusion_model.", "transformer."}) {
-        if (tensor_storage_map.count(prefix + "reference_latent_indicator.weight") &&
-            tensor_storage_map.count(prefix + "ref_latent_proj.weight")) {
-            return VERSION_IDEOGRAM4_6;
-        }
-    }
 
     for (auto& [name, tensor_storage] : tensor_storage_map) {
         if (tensor_storage.name.find("model.diffusion_model.double_blocks.") != std::string::npos ||
@@ -571,11 +556,6 @@ SDVersion ModelLoader::get_sd_version() const {
             }
             if (tensor_storage_map.find("model.diffusion_model.local_decoder.out_conv.weight") != tensor_storage_map.end()) {
                 return VERSION_Z_IMAGE_L2P;
-            }
-            if (tensor_storage_map.find("model.diffusion_model.x_pad_token") == tensor_storage_map.end()) {
-                // The pad tokens are part of the Z-Image architecture and always present in its
-                // checkpoints; Ming-Image shares the Lumina2 shape without them.
-                return VERSION_MING_IMAGE;
             }
             return VERSION_Z_IMAGE;
         }
@@ -710,13 +690,6 @@ SDVersion ModelLoader::get_sd_version() const {
             return VERSION_WAN2_2_TI2V;
         }
         return VERSION_WAN2;
-    }
-    for (const std::string prefix : {"", "model.diffusion_model.", "diffusion_model.", "transformer.", "unet."}) {
-        const auto patch = tensor_storage_map.find(prefix + "patch_embedding.weight");
-        if (patch != tensor_storage_map.end() && patch->second.ne[3] == 147456 &&
-            tensor_storage_map.count(prefix + "blocks.0.attn1.norm_k.weight")) {
-            return VERSION_WAN2_2_TI2V;
-        }
     }
     bool is_inpaint = input_block_weight.ne[2] == 9;
     bool is_ip2p    = input_block_weight.ne[2] == 8;
@@ -1004,22 +977,6 @@ void ModelLoader::process_model_files(bool enable_mmap, bool writable_mmap) {
     model_files_processed = true;
 }
 
-// Alignment a tensor's file offset needs to be read in place from the mapping.
-// A CPU buffer reads the element type, so its size is enough (4 for block types).
-// A GPU device buffer over the mapping (Metal) is read by kernels that load F16 and BF16
-// weights as half4/half4x4 and bfloat4/bfloat4x4 and F32 weights as float4/float4x4, which
-// Metal wants aligned to 8 and 16 bytes (Metal Shading Language specification 4.1,
-// tables 2.3 and 2.5).
-static size_t mmap_required_alignment(ggml_type type, bool device_buffer) {
-    if (device_buffer && (type == GGML_TYPE_F16 || type == GGML_TYPE_BF16)) {
-        return 8;
-    }
-    if (device_buffer && type == GGML_TYPE_F32) {
-        return 16;
-    }
-    return ggml_is_quantized(type) ? 4 : ggml_type_size(type);
-}
-
 std::vector<MmapTensorStore> ModelLoader::mmap_tensors(std::map<std::string, ggml_tensor*>& tensors,
                                                        std::set<std::string> ignore_tensors,
                                                        bool writable_mmap,
@@ -1082,7 +1039,6 @@ std::vector<MmapTensorStore> ModelLoader::mmap_tensors(std::map<std::string, ggm
 
         size_t file_mapped_bytes   = 0;
         size_t file_mapped_tensors = 0;
-        size_t misaligned_tensors  = 0;
 
         for (const auto& tensor_storage : file_tensors) {
             const std::string& name = tensor_storage.name;
@@ -1127,14 +1083,6 @@ std::vector<MmapTensorStore> ModelLoader::mmap_tensors(std::map<std::string, ggm
                 continue;
             }
 
-            // Safetensors only aligns the header to 8 bytes and sets no alignment per tensor.
-            // A tensor below the alignment its readers need is left to load_tensors, which copies it.
-            size_t required_align = mmap_required_alignment(tensor_storage.type, device != nullptr);
-            if (required_align > 1 && tensor_offset % required_align != 0) {
-                misaligned_tensors++;
-                continue;
-            }
-
             ggml_backend_buffer_t buf_mmap = buffer_for_file();
             if (buf_mmap == nullptr) {
                 break;
@@ -1145,11 +1093,6 @@ std::vector<MmapTensorStore> ModelLoader::mmap_tensors(std::map<std::string, ggm
 
             file_mapped_bytes += tensor_size;
             file_mapped_tensors++;
-        }
-
-        if (misaligned_tensors > 0) {
-            LOG_WARN("mmap: %zu tensors of '%s' are not aligned for in-place reads, they are copied instead of mapped",
-                     misaligned_tensors, fdata.path.c_str());
         }
 
         if (file_mapped_bytes > 0) {
@@ -1181,18 +1124,6 @@ std::vector<ggml_backend_buffer_t> ModelLoader::get_device_mmap_buffers() const 
     return buffers;
 }
 
-static bool file_has_mmap_buffer(const ModelFileData& file, ggml_backend_buffer_t buffer) {
-    return buffer && (buffer == file.mmbuffer.get() ||
-                      std::any_of(file.device_mmbuffers.begin(), file.device_mmbuffers.end(),
-                                  [buffer](const auto& entry) { return entry.second.get() == buffer; }));
-}
-
-bool ModelLoader::is_mmap_buffer(ggml_backend_buffer_t buffer) const {
-    return std::any_of(file_data.begin(), file_data.end(), [buffer](const ModelFileData& file) {
-        return file_has_mmap_buffer(file, buffer);
-    });
-}
-
 bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
                                bool enable_mmap,
                                const std::set<std::string>* target_tensor_names,
@@ -1202,9 +1133,6 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
     }
     process_model_files(enable_mmap, false);
 
-    const bool compact_logs   = sd::compact_segment_logs();
-    const auto transfer_stats = sd::segment_transfer_stats();
-    const auto log_level      = compact_logs ? SD_LOG_DEBUG : SD_LOG_INFO;
     std::atomic<int64_t> read_time_ms(0);
     std::atomic<int64_t> memcpy_time_ms(0);
     std::atomic<int64_t> copy_to_backend_time_ms(0);
@@ -1347,7 +1275,13 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
                         break;
                     }
 
-                    if (file_has_mmap_buffer(fdata, dst_tensor->buffer)) {
+                    // skip mmapped tensors
+                    if (dst_tensor->buffer != nullptr && dst_tensor->buffer == fdata.mmbuffer.get()) {
+                        continue;
+                    }
+                    if (dst_tensor->buffer != nullptr &&
+                        std::any_of(fdata.device_mmbuffers.begin(), fdata.device_mmbuffers.end(),
+                                    [&](const auto& entry) { return entry.second.get() == dst_tensor->buffer; })) {
                         continue;
                     }
 
@@ -1491,8 +1425,6 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
 
                         std::lock_guard<std::mutex> lock(backend_tensor_set_mutex);
                         ggml_backend_tensor_set(dst_tensor, convert_buf, 0, ggml_nbytes(dst_tensor));
-                        if (transfer_stats)
-                            transfer_stats->upload_bytes.fetch_add(ggml_nbytes(dst_tensor), std::memory_order_relaxed);
 
                         t1 = ggml_time_ms();
                         copy_to_backend_time_ms.fetch_add(t1 - t0);
@@ -1506,17 +1438,19 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
             });
         }
 
-        while (log_progress) {
+        while (true) {
             size_t current_idx = tensor_idx.load();
             if (current_idx >= tensors_to_process.size() || failed) {
                 break;
             }
             size_t curr_num       = total_tensors_processed + current_idx;
             float elapsed_seconds = (ggml_time_ms() - t_start) / 1000.0f;
+            if (log_progress && total_tensors_to_process > 0) {
                 pretty_bytes_progress(static_cast<int>(curr_num),
                                       static_cast<int>(total_tensors_to_process),
                                       bytes_processed.load(),
                                       elapsed_seconds);
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(total_tensors_to_process <= 4 ? 10 : 200));
         }
 
@@ -1535,17 +1469,14 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
                                   bytes_processed.load(),
                                   (ggml_time_ms() - t_start) / 1000.0f);
         }
-        if (log_progress && !compact_logs && total_tensors_processed < total_tensors_to_process && total_tensors_to_process > 0) {
-            sd::console_progress_newline();
+        if (log_progress && total_tensors_processed < total_tensors_to_process && total_tensors_to_process > 0) {
+            printf("\n");
         }
     }
 
     int64_t end_time = ggml_time_ms();
-    if (transfer_stats)
-        transfer_stats->file_bytes.fetch_add(bytes_processed.load(), std::memory_order_relaxed);
     if (log_progress) {
-        log_printf(log_level, __FILE__, __LINE__,
-                   "loading tensors completed, taking %.2fs (read: %.2fs, memcpy: %.2fs, convert: %.2fs, copy_to_backend: %.2fs)",
+        LOG_INFO("loading tensors completed, taking %.2fs (read: %.2fs, memcpy: %.2fs, convert: %.2fs, copy_to_backend: %.2fs)",
                  (end_time - start_time) / 1000.f,
                  (read_time_ms.load() / (float)last_n_threads) / 1000.f,
                  (memcpy_time_ms.load() / (float)last_n_threads) / 1000.f,
@@ -1761,10 +1692,6 @@ bool ModelLoader::tensor_should_be_converted(const TensorStorage& tensor_storage
     if (type != GGML_TYPE_COUNT) {
         if (ggml_is_quantized(type) && tensor_storage.ne[0] % ggml_blck_size(type) != 0) {
             // Pass, do not convert
-        } else if (ggml_is_quantized(type) && tensor_storage.nelements() == tensor_storage.ne[0]) {
-            // Pass, do not convert. Single-row weights such as norm scales save almost no space when
-            // quantized, and each value scales a whole channel, so rounding errors do not average out.
-            // Checked by element count because GGUF loading drops trailing singleton dimensions.
         } else if (ends_with(name, ".bias")) {
             // Pass, do not convert
         } else if (ends_with(name, ".scale")) {

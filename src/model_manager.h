@@ -7,17 +7,19 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "device_residency_manager.h"
 #include "model_component.h"
 #include "model_loader.h"
-#include "weights/device_residency_manager.h"
-#include "weights/residency.h"
 
 class ModelManager : public DeviceResidencyManager {
 public:
-    using ResidencyMode = sd::weights::ResidencyMode;
+    enum class ResidencyMode {
+        Disk,
+        ParamBackend,
+    };
 
     struct LoraSpec {
         std::string path;
@@ -170,7 +172,6 @@ private:
                                         ggml_backend_t compute_backend) const;
 
 public:
-    ModelManager();
     ~ModelManager() override;
 
     const ModelLoader& loader() const { return model_loader_; }
@@ -204,7 +205,7 @@ public:
     bool set_loras(std::vector<LoraSpec> loras, SDVersion version);
     void set_split_buffer_type(ggml_backend_t compute_backend, ggml_backend_buffer_type_t split_buft, const std::vector<std::pair<ggml_backend_t, size_t>>& device_limits);
 
-    static bool tensor_shape_supports_split_buffer(const ggml_tensor* tensor) { return Residency::tensor_shape_supports_split_buffer(tensor); }
+    static bool tensor_shape_supports_split_buffer(const ggml_tensor* tensor);
 
     std::set<std::string> tensor_names() const;
 
@@ -220,6 +221,7 @@ public:
                                 ModelLoader::FileId source_file                        = 0,
                                 SDVersion source_version                               = VERSION_COUNT);
 
+    ggml_tensor* resolve_param_tensor(ggml_tensor* tensor) const override;
     bool unregister_param_tensors(const std::vector<ggml_tensor*>& tensors);
 
     bool unregister_param_tensors(ModelComponent component,

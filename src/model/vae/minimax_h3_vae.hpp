@@ -10,7 +10,6 @@
 #include <utility>
 #include <vector>
 
-#include "core/image_geometry.h"
 #include "core/rng_mt19937.hpp"
 #include "model/common/rope.hpp"
 #include "model/diffusion/dit.hpp"
@@ -70,36 +69,20 @@ namespace MiniMaxH3VAE {
 
     struct CausalConv3d : public Conv3d {
         std::tuple<int, int, int> temporal_padding;
-        bool pad_spatial_end;
 
         CausalConv3d(int64_t in_channels,
                      int64_t out_channels,
                      std::tuple<int, int, int> kernel_size,
                      std::tuple<int, int, int> stride  = {1, 1, 1},
-                     std::tuple<int, int, int> padding = {0, 0, 0},
-                     bool pad_spatial_end              = false)
+                     std::tuple<int, int, int> padding = {0, 0, 0})
             : Conv3d(in_channels,
                      out_channels,
                      kernel_size,
                      stride,
                      {0, 0, 0}),
-              temporal_padding(padding),
-              pad_spatial_end(pad_spatial_end) {}
+              temporal_padding(padding) {}
 
         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
-            const auto [padding_t, padding_h, padding_w] = temporal_padding;
-            const int temporal_pad                       = padding_t * 2;
-#ifndef SD_USE_UPSTREAM_GGML
-            if (ctx->backend && (temporal_pad || padding_h || padding_w || pad_spatial_end)) {
-                const SDVAEPad3DParams pad{padding_w, padding_w + int(pad_spatial_end),
-                                           padding_h, padding_h + int(pad_spatial_end), temporal_pad};
-                sd_ggml_register_extensions(ctx->backend);
-                ggml_tensor* inputs[] = {x};
-                auto padded           = ggml_ext_op_create(ctx->ggml_ctx, sd_ggml_vae_pad_3d_op(), inputs, 1, &pad);
-                if (padded && ggml_backend_supports_op(ctx->backend, padded))
-                    return Conv3d::forward(ctx, padded);
-            }
-#endif
             auto reflect_pad = [&](ggml_tensor* value, int dim, int amount) {
                 for (int i = 0; i < amount; ++i) {
                     GGML_ASSERT(value->ne[dim] > 1);
@@ -115,22 +98,16 @@ namespace MiniMaxH3VAE {
                 return value;
             };
 
-            if (padding_h || padding_w || pad_spatial_end) {
+            if (std::get<1>(temporal_padding) != 0 || std::get<2>(temporal_padding) != 0) {
                 const int64_t frames   = x->ne[2];
                 const int64_t channels = x->ne[3];
                 // Keep spatial padding in one outer slice to avoid per-channel CUDA launches.
                 x = ggml_reshape_3d(ctx->ggml_ctx, ggml_ext_cont(ctx, x), x->ne[0], x->ne[1], frames * channels);
-                x = reflect_pad(x, 0, padding_w);
-                x = reflect_pad(x, 1, padding_h);
-                if (pad_spatial_end) {
-                    GGML_ASSERT(x->ne[0] > 1 && x->ne[1] > 1);
-                    auto right  = ggml_ext_slice(ctx, x, 0, x->ne[0] - 2, x->ne[0] - 1);
-                    x           = ggml_concat(ctx->ggml_ctx, x, right, 0);
-                    auto bottom = ggml_ext_slice(ctx, x, 1, x->ne[1] - 2, x->ne[1] - 1);
-                    x           = ggml_concat(ctx->ggml_ctx, x, bottom, 1);
-                }
+                x = reflect_pad(x, 0, std::get<2>(temporal_padding));
+                x = reflect_pad(x, 1, std::get<1>(temporal_padding));
                 x = ggml_reshape_4d(ctx->ggml_ctx, x, x->ne[0], x->ne[1], frames, channels);
             }
+            int temporal_pad = std::get<0>(temporal_padding) * 2;
             if (temporal_pad > 0) {
                 x = ggml_ext_pad_ext(ctx,
                                      x,
@@ -151,58 +128,59 @@ namespace MiniMaxH3VAE {
         explicit TemporalGroupNorm(int64_t channels)
             : GroupNorm(32, channels, 1e-6f, true) {}
 
-        ggml_tensor* forward_silu(GGMLRunnerContext* ctx, ggml_tensor* x) {
-#ifndef SD_USE_UPSTREAM_GGML
-            if (ctx->backend && !ctx->weight_adapter) {
-                const SDVAEFrameNormParams norm{num_groups, eps};
-                ggml_tensor* inputs[] = {x, params.at("weight"), params.at("bias")};
-                sd_ggml_register_extensions(ctx->backend);
-                auto fused = ggml_ext_op_create(ctx->ggml_ctx, sd_ggml_vae_frame_norm_op(), inputs, 3, &norm);
-                if (fused && ggml_backend_supports_op(ctx->backend, fused))
-                    return fused;
-            }
-#endif
-            return ggml_silu(ctx->ggml_ctx, forward(ctx, x));
-        }
-
         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) {
-            auto c               = ctx->ggml_ctx;
-            const int64_t width  = x->ne[0];
-            const int64_t height = x->ne[1];
-            const int64_t frames = x->ne[2];
-            const int64_t planes = x->ne[3];
-            GGML_ASSERT(planes % num_channels == 0);
-            const int64_t batch = planes / num_channels;
-            if (frames == 1) {
-                x = ggml_reshape_4d(c, ggml_ext_cont(ctx, x), width, height, num_channels, batch);
-                x = GroupNorm::forward(ctx, x);
-                return ggml_reshape_4d(c, x, width, height, frames, planes);
+            ggml_tensor* result = nullptr;
+            for (int64_t t = 0; t < x->ne[2]; ++t) {
+                auto frame = ggml_ext_slice(ctx, x, 2, t, t + 1);
+                GGML_ASSERT(frame->ne[3] % num_channels == 0);
+                int64_t batch_size = frame->ne[3] / num_channels;
+                frame              = ggml_cont(ctx->ggml_ctx, frame);
+                frame              = ggml_reshape_4d(ctx->ggml_ctx,
+                                                     frame,
+                                                     frame->ne[0],
+                                                     frame->ne[1],
+                                                     num_channels,
+                                                     batch_size);
+                frame              = GroupNorm::forward(ctx, frame);
+                frame              = ggml_reshape_4d(ctx->ggml_ctx,
+                                                     frame,
+                                                     frame->ne[0],
+                                                     frame->ne[1],
+                                                     1,
+                                                     num_channels * batch_size);
+                result             = result == nullptr ? frame : ggml_concat(ctx->ggml_ctx, result, frame, 2);
             }
-            // Treat each frame of each video as an independent GroupNorm batch item.
-            x = ggml_reshape_4d(c, ggml_ext_cont(ctx, x), width * height, frames, num_channels, batch);
-            x = ggml_cont(c, ggml_permute(c, x, 0, 2, 1, 3));
-            x = ggml_reshape_4d(c, x, width, height, num_channels, frames * batch);
-            x = GroupNorm::forward(ctx, x);
-            x = ggml_reshape_4d(c, x, width * height, num_channels, frames, batch);
-            x = ggml_cont(c, ggml_permute(c, x, 0, 2, 1, 3));
-            return ggml_reshape_4d(c, x, width, height, frames, planes);
+            return result;
         }
     };
 
     struct Downsample3D : public GGMLBlock {
+        int spatial_stride;
+
         Downsample3D(int64_t in_channels,
                      int64_t out_channels,
                      int temporal_stride,
-                     int spatial_stride) {
+                     int spatial_stride)
+            : spatial_stride(spatial_stride) {
             blocks["conv"] = std::make_shared<CausalConv3d>(in_channels,
                                                             out_channels,
                                                             std::tuple{3, 3, 3},
                                                             std::tuple{temporal_stride, spatial_stride, spatial_stride},
-                                                            std::tuple{1, 0, 0},
-                                                            spatial_stride == 2);
+                                                            std::tuple{1, 0, 0});
         }
 
         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) {
+            if (spatial_stride == 2) {
+                GGML_ASSERT(x->ne[0] > 1 && x->ne[1] > 1);
+                const int64_t frames   = x->ne[2];
+                const int64_t channels = x->ne[3];
+                x                      = ggml_reshape_3d(ctx->ggml_ctx, ggml_ext_cont(ctx, x), x->ne[0], x->ne[1], frames * channels);
+                auto right             = ggml_ext_slice(ctx, x, 0, x->ne[0] - 2, x->ne[0] - 1);
+                x                      = ggml_concat(ctx->ggml_ctx, x, right, 0);
+                auto bottom            = ggml_ext_slice(ctx, x, 1, x->ne[1] - 2, x->ne[1] - 1);
+                x                      = ggml_concat(ctx->ggml_ctx, x, bottom, 1);
+                x                      = ggml_reshape_4d(ctx->ggml_ctx, x, x->ne[0], x->ne[1], frames, channels);
+            }
             return std::dynamic_pointer_cast<CausalConv3d>(blocks["conv"])->forward(ctx, x);
         }
     };
@@ -238,8 +216,8 @@ namespace MiniMaxH3VAE {
             auto norm2 = std::dynamic_pointer_cast<TemporalGroupNorm>(blocks["norm2"]);
             auto conv1 = std::dynamic_pointer_cast<CausalConv3d>(blocks["conv1"]);
             auto conv2 = std::dynamic_pointer_cast<CausalConv3d>(blocks["conv2"]);
-            auto h     = conv1->forward(ctx, norm1->forward_silu(ctx, x));
-            h          = conv2->forward(ctx, norm2->forward_silu(ctx, h));
+            auto h     = conv1->forward(ctx, ggml_silu(ctx->ggml_ctx, norm1->forward(ctx, x)));
+            h          = conv2->forward(ctx, ggml_silu(ctx->ggml_ctx, norm2->forward(ctx, h)));
             if (in_channels != out_channels) {
                 x = std::dynamic_pointer_cast<CausalConv3d>(blocks["nin_shortcut"])->forward(ctx, x);
             }
@@ -300,9 +278,31 @@ namespace MiniMaxH3VAE {
             }
             auto norm = std::dynamic_pointer_cast<TemporalGroupNorm>(blocks["norm_out"]);
             auto conv = std::dynamic_pointer_cast<CausalConv3d>(blocks["conv_out"]);
-            return conv->forward(ctx, norm->forward_silu(ctx, x));
+            return conv->forward(ctx, ggml_silu(ctx->ggml_ctx, norm->forward(ctx, x)));
         }
     };
+
+    static ggml_tensor* attention_layout(ggml_context* ctx, ggml_tensor* x) {
+        x = ggml_cont(ctx, ggml_permute(ctx, x, 0, 2, 1, 3));
+        return ggml_reshape_3d(ctx, x, x->ne[0], x->ne[1], x->ne[2] * x->ne[3]);
+    }
+
+    static ggml_tensor* apply_partial_rope(GGMLRunnerContext* runner_ctx,
+                                           ggml_tensor* x,
+                                           ggml_tensor* pe) {
+        auto ctx        = runner_ctx->ggml_ctx;
+        int64_t rot_dim = pe->ne[2] * 2;
+        auto rotated    = Rope::apply_rope(runner_ctx,
+                                           ggml_ext_slice(runner_ctx, x, 0, 0, rot_dim),
+                                           pe,
+                                           false);
+        if (rot_dim == x->ne[0]) {
+            return rotated;
+        }
+        auto tail = attention_layout(ctx,
+                                     ggml_ext_slice(runner_ctx, x, 0, rot_dim, x->ne[0]));
+        return ggml_concat(ctx, rotated, tail, 0);
+    }
 
     struct DecoderAttention : public GGMLBlock {
         static constexpr int head_dim = 64;
@@ -328,12 +328,30 @@ namespace MiniMaxH3VAE {
                                                   num_head,
                                                   sequence,
                                                   batch_size);
-            auto qkv            = ggml_ext_chunk(ctx, qkv_projection, 3, 0, false);
-            auto q              = ggml_rms_norm(ctx->ggml_ctx, qkv[0], 1e-5f);
-            auto k              = ggml_rms_norm(ctx->ggml_ctx, qkv[1], 1e-5f);
-            return {Rope::apply_rope(ctx, q, pe, false),
-                    Rope::apply_rope(ctx, k, pe, false),
-                    qkv[2]};
+            auto qkv            = ggml_ext_chunk(ctx, qkv_projection, 3, 0);
+            auto q              = ggml_reshape_4d(ctx->ggml_ctx,
+                                                  qkv[0],
+                                                  head_dim,
+                                                  num_head,
+                                                  sequence,
+                                                  batch_size);
+            auto k              = ggml_reshape_4d(ctx->ggml_ctx,
+                                                  qkv[1],
+                                                  head_dim,
+                                                  num_head,
+                                                  sequence,
+                                                  batch_size);
+            auto v              = ggml_reshape_4d(ctx->ggml_ctx,
+                                                  qkv[2],
+                                                  head_dim,
+                                                  num_head,
+                                                  sequence,
+                                                  batch_size);
+            q                   = ggml_rms_norm(ctx->ggml_ctx, q, 1e-5f);
+            k                   = ggml_rms_norm(ctx->ggml_ctx, k, 1e-5f);
+            q                   = apply_partial_rope(ctx, q, pe);
+            k                   = apply_partial_rope(ctx, k, pe);
+            return {q, k, v};
         }
 
         std::array<ggml_tensor*, 3> project_sol(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* pe) {
@@ -375,7 +393,7 @@ namespace MiniMaxH3VAE {
                                                     num_head,
                                                     nullptr,
                                                     true,
-                                                    ctx->attn_type);
+                                                    ctx->flash_attn_enabled);
             return to_out->forward(ctx, out);
         }
     };
@@ -389,19 +407,8 @@ namespace MiniMaxH3VAE {
         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) {
             auto w1   = std::dynamic_pointer_cast<Linear>(blocks["w1"]);
             auto w2   = std::dynamic_pointer_cast<Linear>(blocks["w2"]);
-            auto proj = w1->forward(ctx, x);
-#ifndef SD_USE_UPSTREAM_GGML
-            if (sd_backend_is(ctx->backend, "Vulkan") && proj->op == GGML_OP_ADD && proj->view_src == proj->src[0] &&
-                proj->src[0]->op == GGML_OP_MUL_MAT && proj->src[0]->src[0]->type == GGML_TYPE_F16) {
-                // Keep the projection and bias separate so the backend can write the compact gate directly.
-                sd_ggml_register_extensions(ctx->backend);
-                ggml_tensor* inputs[] = {proj->src[0], proj->src[1]};
-                auto* gate            = ggml_ext_op_create(ctx->ggml_ctx, sd_ggml_swiglu_bias_op(), inputs, 2, nullptr);
-                if (gate && ggml_backend_supports_op(ctx->backend, gate))
+            auto gate = ggml_swiglu(ctx->ggml_ctx, w1->forward(ctx, x));
             return w2->forward(ctx, gate);
-        }
-#endif
-            return w2->forward(ctx, ggml_swiglu(ctx->ggml_ctx, proj));
         }
     };
 
@@ -641,7 +648,6 @@ namespace MiniMaxH3VAE {
         sd::Tensor<float> latents_mean;
         sd::Tensor<float> latents_std;
         sd::Tensor<float> rope_cache;
-        std::array<int64_t, 3> rope_shape{};
 
         MiniMaxH3VideoVAERunner(ggml_backend_t backend,
                                 const String2TensorStorage& tensor_storage_map,
@@ -743,6 +749,40 @@ namespace MiniMaxH3VAE {
             return params;
         }
 
+        static sd::Tensor<float> repeat_last_frame(const sd::Tensor<float>& input,
+                                                   int64_t count) {
+            auto result = input;
+            auto last   = sd::ops::slice(input, 2, input.shape()[2] - 1, input.shape()[2]);
+            for (int64_t i = 0; i < count; ++i) {
+                result = sd::ops::concat(result, last, 2);
+            }
+            return result;
+        }
+
+        static sd::Tensor<float> blend_temporal(const sd::Tensor<float>& previous,
+                                                const sd::Tensor<float>& current,
+                                                int64_t extent) {
+            auto output            = current;
+            extent                 = std::min({extent, previous.shape()[2], current.shape()[2]});
+            int64_t previous_start = previous.shape()[2] - extent;
+            for (int64_t b = 0; b < current.shape()[4]; ++b) {
+                for (int64_t c = 0; c < current.shape()[3]; ++c) {
+                    for (int64_t t = 0; t < extent; ++t) {
+                        float wb = static_cast<float>(t) / extent;
+                        float wa = 1.f - wb;
+                        for (int64_t h = 0; h < current.shape()[1]; ++h) {
+                            for (int64_t w = 0; w < current.shape()[0]; ++w) {
+                                output.index(w, h, t, c, b) =
+                                    previous.index(w, h, previous_start + t, c, b) * wa +
+                                    current.index(w, h, t, c, b) * wb;
+                            }
+                        }
+                    }
+                }
+            }
+            return output;
+        }
+
         sd::Tensor<float> encode(int n_threads,
                                  const sd::Tensor<float>& x,
                                  sd_tiling_params_t tiling_params,
@@ -770,7 +810,7 @@ namespace MiniMaxH3VAE {
                 pad += 17;
             }
             if (pad > 0) {
-                input = sd::pad_video_tensor(input, input.shape()[2] + pad);
+                input = repeat_last_frame(input, pad);
             }
             auto plan   = make_vae_temporal_tile_plan(input.shape()[2], {17, 0});
             auto result = process_vae_temporal_tiles(input, plan, [&](const sd::Tensor<float>& chunk, const VAETemporalTile& tile) {
@@ -829,28 +869,13 @@ namespace MiniMaxH3VAE {
                                                       });
         }
 
-        ggml_cgraph* build_graph(ggml_tensor* tile, bool decode_graph) override {
-            GGML_ASSERT(decode_graph && !config.sol);
-            const std::array<int64_t, 3> shape{tile->ne[0], tile->ne[1], tile->ne[2]};
-            if (rope_shape != shape) {
-                rope_cache = build_rope(shape[0], shape[1], shape[2]);
-                rope_shape = shape;
-            }
-            auto* graph = new_graph_custom(H3_VIDEO_VAE_GRAPH_SIZE);
-            auto ctx    = get_context(graph);
-            auto* out   = model.decode(&ctx, tile, make_input(rope_cache), nullptr, {}, make_input(pixel_mean), make_input(pixel_std));
-            ggml_build_forward_expand(graph, out);
-            return graph;
-        }
-
         sd::Tensor<float> decode(int n_threads,
                                  const sd::Tensor<float>& x,
                                  sd_tiling_params_t tiling_params,
                                  bool decode_video = false,
                                  bool circular_x   = false,
                                  bool circular_y   = false,
-                                 bool silent                 = false,
-                                 sd::Tensor<uint8_t>* packed = nullptr) override {
+                                 bool silent       = false) override {
             auto input = ensure_video_shape(x);
             if (config.sol) {
                 circular_x = circular_x || circular_x_enabled;
@@ -875,11 +900,7 @@ namespace MiniMaxH3VAE {
                 LOG_ERROR("H3 image VAE decodes single-frame latents only");
                 return {};
             }
-            sd::Tensor<float> result;
             if (input.shape()[2] == 1) {
-                const DecodeWindows windows{make_vae_temporal_tile_plan(1, {1, 0}), 1, config.patch_size_t - 1, 1, 0};
-                if (decode_tiled_gpu(n_threads, input, tiling, circular_x, circular_y, silent, result, packed, &windows) != TileDecodeStatus::Fallback)
-                    return result;
                 auto decoded = VAE::decode(n_threads,
                                            input,
                                            tiling,
@@ -912,19 +933,15 @@ namespace MiniMaxH3VAE {
                 num_chunks += 1;
             }
             if (pad_tokens > 0) {
-                input = sd::pad_video_tensor(input, input.shape()[2] + pad_tokens);
+                input = repeat_last_frame(input, pad_tokens);
             }
 
-            constexpr int64_t frame_stride = frames_per_chunk - frame_pre_padding;
-            const int64_t expected_frames  = ((x.shape()[2] - token_overlap) / tokens_per_chunk) * frame_stride + frame_overlap;
-            const DecodeWindows windows{make_vae_temporal_tile_plan(input.shape()[2], {tokens_per_chunk + token_overlap, token_overlap}),
-                                        expected_frames, frame_pre_padding, frame_stride, frame_overlap};
-            const auto& plan = windows.plan;
+            sd::Tensor<float> overlap;
+            auto plan = make_vae_temporal_tile_plan(
+                input.shape()[2],
+                {static_cast<int>(tokens_per_chunk + token_overlap), static_cast<int>(token_overlap)});
             GGML_ASSERT(plan.tiles.size() == static_cast<size_t>(num_chunks));
-            if (decode_tiled_gpu(n_threads, input, tiling, circular_x, circular_y, silent, result, packed, &windows) != TileDecodeStatus::Fallback)
-                return result;
-            for (const auto& tile : plan.tiles) {
-                auto chunk = sd::ops::slice(input, 2, tile.start, tile.end);
+            auto result = process_vae_temporal_tiles(input, plan, [&](const sd::Tensor<float>& chunk, const VAETemporalTile& tile) {
                 // keep the runner alive across chunks; ending it here would
                 // evict and reload the decoder weights every chunk
                 auto decoded = VAE::decode(n_threads,
@@ -936,42 +953,41 @@ namespace MiniMaxH3VAE {
                                            silent,
                                            false);
                 if (decoded.empty()) {
+                    return sd::Tensor<float>();
+                }
+
+                int64_t first_end = std::min<int64_t>(frames_per_chunk, decoded.shape()[2]);
+                auto first        = sd::ops::slice(decoded,
+                                                   2,
+                                                   std::min<int64_t>(frame_pre_padding, first_end),
+                                                   first_end);
+                if (!overlap.empty()) {
+                    first   = blend_temporal(overlap, first, frame_overlap);
+                    overlap = {};
+                }
+
+                if (decoded.shape()[2] > frames_per_chunk + frame_pre_padding) {
+                    overlap = sd::ops::slice(decoded,
+                                             2,
+                                             frames_per_chunk + frame_pre_padding,
+                                             decoded.shape()[2]);
+                }
+                if (tile.last && !overlap.empty()) {
+                    first   = sd::ops::concat(first, overlap, 2);
+                    overlap = {};
+                }
+                return first;
+            });
             runner_end();
+            if (result.empty()) {
                 return {};
             }
-                if (result.empty()) {
-                    auto shape = decoded.shape();
-                    shape[2]   = expected_frames;
-                    result.resize(std::move(shape));
-            }
 
-                // Each window contributes frames [3, 20) and leaves [23, 28) in place
-                // for the next window to blend, avoiding repeated copies of the clip.
-                const int64_t start      = tile.index * frame_stride;
-                const int64_t count      = std::min(frame_stride + frame_overlap, expected_frames - start);
-                const int64_t frame_size = decoded.shape()[0] * decoded.shape()[1];
-                const int64_t planes     = decoded.shape()[3] * decoded.shape()[4];
-                GGML_ASSERT(decoded.shape()[2] == frames_per_chunk + frame_pre_padding + frame_overlap);
-                sd::tensor_for_each(
-                    planes * count, [&](int64_t index) {
-                        const int64_t plane = index / count;
-                        const int64_t t     = index % count;
-                        const int64_t src_t = t + frame_pre_padding + (t >= frame_stride ? frame_pre_padding : 0);
-                        const auto* src     = decoded.data() + (plane * decoded.shape()[2] + src_t) * frame_size;
-                        auto* dst           = result.data() + (plane * expected_frames + start + t) * frame_size;
-                        if (!tile.first && t < frame_overlap) {
-                            const float wb = static_cast<float>(t) / frame_overlap;
-                            const float wa = 1.f - wb;
-                            for (int64_t i = 0; i < frame_size; ++i) {
-                                dst[i] = dst[i] * wa + src[i] * wb;
-                            }
-                        } else {
-                            std::copy_n(src, frame_size, dst);
-                        }
-                    },
-                    1);
+            int64_t expected_frames = input.shape()[2] <= 1 ? 1 : ((x.shape()[2] - 2) / 5) * 17 + 5;
+            expected_frames         = std::max<int64_t>(1, expected_frames);
+            if (result.shape()[2] > expected_frames) {
+                result = sd::ops::slice(result, 2, 0, expected_frames);
             }
-            runner_end();
             return result;
         }
 
@@ -1022,11 +1038,9 @@ namespace MiniMaxH3VAE {
             sd::Tensor<float> shifted_rope;
             sd::Tensor<int32_t> sol_row_ids;
             if (decode_graph) {
-                const std::array<int64_t, 3> shape{input.shape()[0], input.shape()[1], input.shape()[2]};
-                if (rope_shape != shape) {
-                    rope_cache = build_rope(shape[0], shape[1], shape[2]);
-                    rope_shape = shape;
-                }
+                rope_cache = build_rope(input.shape()[0],
+                                        input.shape()[1],
+                                        input.shape()[2]);
                 if (config.sol) {
                     const auto& shape  = input.shape();
                     sol_plan           = std::make_unique<SolAttentionPlan>(shape[0], shape[1], shape[2], false);

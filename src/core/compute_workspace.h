@@ -3,19 +3,14 @@
 
 #include <array>
 #include <functional>
-#include <memory>
 #include <vector>
 
-#include "core/alloc_status.h"
-#include "core/ggml_compat.h"
+#include "ggml-backend.h"
 
 namespace sd {
-    using CheckHostMemory = std::function<bool(size_t bytes, bool require_available)>;
-
     struct BackendBufferSize {
         ggml_backend_t backend = nullptr;
         size_t bytes           = 0;
-        size_t scratch_bytes   = 0;
     };
 
     class ComputeWorkspace {
@@ -31,8 +26,6 @@ namespace sd {
             std::vector<BackendBufferSize> buffers;
         };
         std::array<CachedMeasurement, 2> measurement_cache_;
-        struct MeasurementScheduler;
-        std::unique_ptr<MeasurementScheduler> measurement_;
 
         ggml_backend_sched_t make_scheduler(size_t graph_size);
         bool release_scheduler();
@@ -43,7 +36,8 @@ namespace sd {
         };
         using AssignNodes = std::function<void(ggml_backend_sched_t, ggml_cgraph*)>;
 
-        explicit ComputeWorkspace(ggml_backend_t backend);
+        explicit ComputeWorkspace(ggml_backend_t backend)
+            : backend_(backend) {}
         ~ComputeWorkspace();
         ComputeWorkspace(const ComputeWorkspace&)            = delete;
         ComputeWorkspace& operator=(const ComputeWorkspace&) = delete;
@@ -58,9 +52,6 @@ namespace sd {
             const AssignNodes& assign_nodes,
             bool cache_measurement = false);
         void synchronize() const;
-#ifndef SD_USE_UPSTREAM_GGML
-        ggml_backend_submission_t defer_segment();
-#endif
         bool segment_end() noexcept;
         bool release();
         bool active() const { return active_; }

@@ -6,40 +6,193 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
-#include <sstream>
+#include <fstream>
+#include <string>
+#include <vector>
 
-#include "json.hpp"
+#define STB_IMAGE_IMPLEMENTATION
+#define STB_IMAGE_STATIC
+#define STBI_WINDOWS_UTF8
+#include "stb_image.h"
 
-#define STB_IMAGE_RESIZE_STATIC
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#define STB_IMAGE_WRITE_STATIC
+#define STBIW_WINDOWS_UTF8
+#include "stb_image_write.h"
+
 #define STB_IMAGE_RESIZE_IMPLEMENTATION
+#define STB_IMAGE_RESIZE_STATIC
 #include "stb_image_resize.h"
 
-using MediaResult = std::unique_ptr<sd_dgl_result_t, decltype(&sd_dgl_result_free)>;
+#ifdef SD_USE_WEBP
+#include "webp/decode.h"
+#include "webp/encode.h"
+#include "webp/mux.h"
+#endif
 
-static MediaResult run_media(const std::string& source, const sd_dgl_input_t* inputs = nullptr, size_t count = 0) {
-    std::unique_ptr<sd_dgl_ctx_t, decltype(&sd_dgl_ctx_free)> context(sd_dgl_ctx_create_once(), sd_dgl_ctx_free);
-    sd_dgl_result_t* result = nullptr;
-    if (!context || !sd_dgl_ctx_set(context.get(), "log_execution_time", "off") ||
-        sd_dgl_run(context.get(), source.c_str(), inputs, count, &result) != SD_STATUS_OK)
-        LOG_ERROR("media I/O failed: %s", sd_dgl_error());
-    return MediaResult(result, sd_dgl_result_free);
+#ifdef SD_USE_WEBM
+#include "mkvmuxer/mkvmuxer.h"
+#include "mkvmuxer/mkvwriter.h"
+#endif
+
+namespace fs = std::filesystem;
+
+#ifdef SD_USE_WEBP
+struct WebPFreeDeleter {
+    void operator()(void* ptr) const {
+        if (ptr != nullptr) {
+            WebPFree(ptr);
+        }
+    }
+};
+
+struct WebPMuxDeleter {
+    void operator()(WebPMux* mux) const {
+        if (mux != nullptr) {
+            WebPMuxDelete(mux);
+        }
+    }
+};
+
+struct WebPAnimEncoderDeleter {
+    void operator()(WebPAnimEncoder* enc) const {
+        if (enc != nullptr) {
+            WebPAnimEncoderDelete(enc);
+        }
+    }
+};
+
+struct WebPDataGuard {
+    WebPDataGuard() {
+        WebPDataInit(&data);
+    }
+
+    ~WebPDataGuard() {
+        WebPDataClear(&data);
+    }
+
+    WebPData data;
+};
+
+struct WebPPictureGuard {
+    WebPPictureGuard()
+        : initialized(WebPPictureInit(&picture) != 0) {
+    }
+
+    ~WebPPictureGuard() {
+        if (initialized) {
+            WebPPictureFree(&picture);
+        }
+    }
+
+    WebPPicture picture;
+    bool initialized;
+};
+
+using WebPBufferPtr      = std::unique_ptr<uint8_t, WebPFreeDeleter>;
+using WebPMuxPtr         = std::unique_ptr<WebPMux, WebPMuxDeleter>;
+using WebPAnimEncoderPtr = std::unique_ptr<WebPAnimEncoder, WebPAnimEncoderDeleter>;
+#endif
+
+#ifdef SD_USE_WEBM
+class MemoryMkvWriter : public mkvmuxer::IMkvWriter {
+public:
+    mkvmuxer::int32 Write(const void* buf, mkvmuxer::uint32 len) override {
+        if (buf == nullptr && len > 0) {
+            return -1;
+        }
+        const size_t end_pos = position_ + static_cast<size_t>(len);
+        if (end_pos > data_.size()) {
+            data_.resize(end_pos);
+        }
+        if (len > 0) {
+            memcpy(data_.data() + position_, buf, len);
+        }
+        position_ = end_pos;
+        return 0;
+    }
+
+    mkvmuxer::int64 Position() const override {
+        return static_cast<mkvmuxer::int64>(position_);
+    }
+
+    mkvmuxer::int32 Position(mkvmuxer::int64 position) override {
+        if (position < 0) {
+            return -1;
+        }
+        const size_t target = static_cast<size_t>(position);
+        if (target > data_.size()) {
+            data_.resize(target);
+        }
+        position_ = target;
+        return 0;
+    }
+
+    bool Seekable() const override {
+        return true;
+    }
+
+    void ElementStartNotify(mkvmuxer::uint64, mkvmuxer::int64) override {
+    }
+
+    const std::vector<uint8_t>& data() const {
+        return data_;
+    }
+
+private:
+    std::vector<uint8_t> data_;
+    size_t position_ = 0;
+};
+#endif
+
+bool read_binary_file_bytes(const char* path, std::vector<uint8_t>& data) {
+    std::ifstream fin(fs::u8path(path), std::ios::binary);
+    if (!fin) {
+        return false;
+    }
+
+    fin.seekg(0, std::ios::end);
+    std::streampos size = fin.tellg();
+    if (size < 0) {
+        return false;
+    }
+    fin.seekg(0, std::ios::beg);
+
+    data.resize(static_cast<size_t>(size));
+    if (!data.empty()) {
+        fin.read(reinterpret_cast<char*>(data.data()), size);
+        if (!fin) {
+            return false;
+        }
+    }
+    return true;
 }
 
-static sd_dgl_input_t tensor_input(const char* name, const sd_tensor_t* tensor) {
-    sd_dgl_input_t input{};
-    input.name         = name;
-    input.kind         = SD_DGL_INPUT_TENSOR;
-    input.value.tensor = tensor;
-    return input;
+bool write_binary_file_bytes(const std::string& path, const std::vector<uint8_t>& data) {
+    std::ofstream fout(fs::u8path(path), std::ios::binary);
+    if (!fout) {
+        return false;
+    }
+
+    if (!data.empty()) {
+        fout.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+        if (!fout) {
+            return false;
+        }
+    }
+    return true;
 }
 
-static sd_dgl_input_t bytes_input(const char* name, const void* data, size_t size) {
-    sd_dgl_input_t input{};
-    input.name        = name;
-    input.kind        = SD_DGL_INPUT_BYTES;
-    input.value.bytes = {data, size};
-    return input;
+uint32_t read_u32_le_bytes(const uint8_t* data) {
+    return static_cast<uint32_t>(data[0]) |
+           (static_cast<uint32_t>(data[1]) << 8) |
+           (static_cast<uint32_t>(data[2]) << 16) |
+           (static_cast<uint32_t>(data[3]) << 24);
 }
 
 int stbi_ext_write_png_to_func(stbi_write_func* func,
@@ -509,38 +662,43 @@ void write_fourcc(std::vector<uint8_t>& data, const char* fourcc) {
 static std::vector<uint8_t> audio_to_pcm16_bytes(const sd_audio_t* audio) {
     if (audio == nullptr || audio->data == nullptr || audio->sample_count == 0 || audio->channels == 0 || audio->sample_rate == 0) {
         return {};
-    const auto* root  = sd_dgl_result_root(result.get());
-    const void* bytes = nullptr;
-    size_t size       = 0;
-    if (sd_dgl_value_get_bytes(sd_dgl_value_field(root, "data"), &bytes, &size) != SD_STATUS_OK || !size)
-        return {};
-    if (mime_type) {
-        const char* mime = nullptr;
-        size_t length    = 0;
-        if (sd_dgl_value_get_string(sd_dgl_value_field(root, "mime_type"), &mime, &length) != SD_STATUS_OK)
-            return {};
-        mime_type->assign(mime, length);
     }
-    const auto* first = static_cast<const uint8_t*>(bytes);
-    return {first, first + size};
+
+    const size_t pcm_samples = static_cast<size_t>(audio->sample_count) * static_cast<size_t>(audio->channels);
+    std::vector<uint8_t> bytes(pcm_samples * sizeof(int16_t));
+    auto* pcm = reinterpret_cast<int16_t*>(bytes.data());
+    for (size_t i = 0; i < pcm_samples; ++i) {
+        const float sample = std::clamp(audio->data[i], -1.0f, 1.0f);
+        pcm[i]             = static_cast<int16_t>(std::lrint(sample * 32767.0f));
+    }
+    return bytes;
 }
 
 static std::pair<uint64_t, uint64_t> audio_sample_range_for_video_frame(const sd_audio_t* audio, int frame_idx, int num_frames, int fps) {
     if (audio == nullptr || fps <= 0 || num_frames <= 0) {
         return {0, 0};
     }
-    return names;
+    const uint64_t total = audio->sample_count;
+    const uint64_t start = static_cast<uint64_t>((static_cast<long double>(frame_idx) * total) / num_frames);
+    const uint64_t end   = frame_idx + 1 == num_frames
+                               ? total
+                               : static_cast<uint64_t>((static_cast<long double>(frame_idx + 1) * total) / num_frames);
+    return {start, std::max(start, end)};
 }
 
 EncodedImageFormat encoded_image_format_from_path(const std::string& path) {
-    auto ext = std::filesystem::u8path(path).extension().u8string();
-    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return char(std::tolower(c)); });
-    if (ext == ".jpg" || ext == ".jpeg" || ext == ".jpe")
+    std::string ext = fs::u8path(path).extension().u8string();
+    std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+
+    if (ext == ".jpg" || ext == ".jpeg" || ext == ".jpe") {
         return EncodedImageFormat::JPEG;
-    if (ext == ".png")
+    }
+    if (ext == ".png") {
         return EncodedImageFormat::PNG;
-    if (ext == ".webp")
+    }
+    if (ext == ".webp") {
         return EncodedImageFormat::WEBP;
+    }
     return EncodedImageFormat::UNKNOWN;
 }
 
@@ -554,17 +712,11 @@ std::vector<uint8_t> encode_image_to_vector(EncodedImageFormat format,
     std::vector<uint8_t> buffer;
     const auto metadata = format == EncodedImageFormat::WEBP ? std::string() : generation_info_to_image_metadata(parameters);
 
-bool write_image_to_file(const std::string& path, const uint8_t* image, int width, int height, int channels, const std::string& parameters, int quality) {
-    if (!image || width < 1 || height < 1 || (channels != 1 && channels != 3 && channels != 4))
-        return false;
-    const auto tensor = image_tensor({uint32_t(width), uint32_t(height), uint32_t(channels), const_cast<uint8_t*>(image)});
-    if (!tensor)
-        return false;
-    const sd_dgl_input_t inputs[] = {tensor_input("pixels", tensor.get()), media_path_input(path.c_str())};
-    const auto source             = "fn main(pixels,path) { image::save(path, pixels, metadata=" + nlohmann::json(parameters).dump() +
-                                    ", quality=" + std::to_string(std::clamp(quality, 1, 100)) + ") }";
-    return bool(run_media(source, inputs, 2));
-}
+    auto write_func = [&buffer](void* context, void* data, int size) {
+        (void)context;
+        uint8_t* src = reinterpret_cast<uint8_t*>(data);
+        buffer.insert(buffer.end(), src, src + size);
+    };
 
     struct ContextWrapper {
         decltype(write_func)& func;
@@ -643,57 +795,21 @@ bool load_sd_image_from_file(sd_image_t* image,
     if (image->data == nullptr) {
         return false;
     }
-
-    const uint8_t* pixels = view.data;
-    std::vector<uint8_t> rgb;
-    if (view.channel == 1 && channels == 3) {
-        rgb.resize(size_t(width) * height * 3);
-        for (size_t i = 0; i < rgb.size(); ++i)
-            rgb[i] = pixels[i / 3];
-        pixels = rgb.data();
-    }
-    pixels += (size_t(crop_y) * width + crop_x) * channels;
-    const int out_width  = resize ? expected_width : width;
-    const int out_height = resize ? expected_height : height;
-    if (out_width > 16384 || out_height > 16384 || uint64_t(out_width) * out_height > 64 * 1024 * 1024)
-        return nullptr;
-    std::unique_ptr<uint8_t, FreeDeleter> out(static_cast<uint8_t*>(malloc(size_t(out_width) * out_height * channels)));
-    if (!out)
-        return nullptr;
-    if (resize) {
-        if (!stbir_resize(pixels, crop_w, crop_h, width * channels, out.get(), out_width, out_height, 0, STBIR_TYPE_UINT8,
-                          channels, channels == 4 ? 3 : STBIR_ALPHA_CHANNEL_NONE, 0,
-                          STBIR_EDGE_CLAMP, STBIR_EDGE_CLAMP, STBIR_FILTER_BOX, STBIR_FILTER_BOX, STBIR_COLORSPACE_SRGB, nullptr))
-            return nullptr;
-    } else {
-        std::memcpy(out.get(), pixels, size_t(width) * height * channels);
-    }
-    width  = out_width;
-    height = out_height;
-    return out.release();
-}
-
-uint8_t* load_image_from_file(const char* path, int& width, int& height, int& out_channel, int expected_width, int expected_height, int expected_channel) {
-    const auto input  = media_path_input(path);
-    const auto source = "fn main(path) { return { image=image::load(path, channels=" +
-                        std::to_string(expected_channel) + ", strict_channels=true) } }";
-    return image_pixels(run_media(source, &input, 1), width, height, out_channel, expected_width, expected_height, expected_channel == 0);
-}
-
-bool load_sd_image_from_file(SDImage* image, const char* path, int expected_width, int expected_height, int expected_channel) {
-    int width = 0, height = 0, channels = 0;
-    auto* pixels = load_image_from_file(path, width, height, channels, expected_width, expected_height, expected_channel);
-    if (!pixels)
-        return false;
-    *image = {uint32_t(width), uint32_t(height), uint32_t(channels), pixels};
+    image->width   = width;
+    image->height  = height;
+    image->channel = resolved_channel;
     return true;
 }
 
-uint8_t* load_image_from_memory(const char* bytes, size_t size, int& width, int& height, int& out_channel, int expected_width, int expected_height, int expected_channel) {
-    const auto input  = bytes_input("data", bytes, size);
-    const auto source = "fn main(data) { return { image=image::decode(data, channels=" +
-                        std::to_string(expected_channel) + ", strict_channels=true) } }";
-    return image_pixels(run_media(source, &input, 1), width, height, out_channel, expected_width, expected_height, expected_channel == 0);
+uint8_t* load_image_from_memory(const char* image_bytes,
+                                int len,
+                                int& width,
+                                int& height,
+                                int& out_channel,
+                                int expected_width,
+                                int expected_height,
+                                int expected_channel) {
+    return load_image_common(true, image_bytes, len, width, height, expected_width, expected_height, expected_channel, out_channel);
 }
 
 static void append_avi_metadata(std::vector<uint8_t>& data, const std::string& parameters) {
@@ -1265,35 +1381,197 @@ bool write_wav_to_file(const std::string& path,
                        uint32_t sample_rate) {
     if (interleaved_samples == nullptr || sample_count == 0 || channels == 0 || sample_rate == 0) {
         return false;
-    const sd_dgl_input_t inputs[] = {tensor_input("samples", tensor.get()), media_path_input(path.c_str())};
-    const auto source             = "fn main(samples,path) { audio::save(path, { samples=samples, sample_rate=" +
-                                    std::to_string(rate) + " }, format=\"pcm16\") }";
-    return bool(run_media(source, inputs, 2));
+    }
+
+    std::ofstream file(fs::u8path(path), std::ios::binary);
+    if (!file.is_open()) {
+        return false;
+    }
+
+    uint32_t bits_per_sample  = 16;
+    uint32_t bytes_per_sample = bits_per_sample / 8;
+    uint32_t block_align      = channels * bytes_per_sample;
+    uint32_t byte_rate        = sample_rate * block_align;
+    uint32_t data_size        = static_cast<uint32_t>(sample_count * channels * bytes_per_sample);
+    uint32_t riff_size        = 36 + data_size;
+
+    file.write("RIFF", 4);
+    file.write(reinterpret_cast<const char*>(&riff_size), sizeof(riff_size));
+    file.write("WAVE", 4);
+    file.write("fmt ", 4);
+
+    uint32_t fmt_size            = 16;
+    uint16_t audio_format        = 1;
+    uint16_t wav_channels        = static_cast<uint16_t>(channels);
+    uint16_t wav_block_align     = static_cast<uint16_t>(block_align);
+    uint16_t wav_bits_per_sample = static_cast<uint16_t>(bits_per_sample);
+    file.write(reinterpret_cast<const char*>(&fmt_size), sizeof(fmt_size));
+    file.write(reinterpret_cast<const char*>(&audio_format), sizeof(audio_format));
+    file.write(reinterpret_cast<const char*>(&wav_channels), sizeof(wav_channels));
+    file.write(reinterpret_cast<const char*>(&sample_rate), sizeof(sample_rate));
+    file.write(reinterpret_cast<const char*>(&byte_rate), sizeof(byte_rate));
+    file.write(reinterpret_cast<const char*>(&wav_block_align), sizeof(wav_block_align));
+    file.write(reinterpret_cast<const char*>(&wav_bits_per_sample), sizeof(wav_bits_per_sample));
+
+    file.write("data", 4);
+    file.write(reinterpret_cast<const char*>(&data_size), sizeof(data_size));
+
+    std::vector<int16_t> pcm(sample_count * channels);
+    for (size_t i = 0; i < pcm.size(); ++i) {
+        float sample = std::max(-1.0f, std::min(1.0f, interleaved_samples[i]));
+        pcm[i]       = static_cast<int16_t>(std::lrint(sample * 32767.0f));
+    }
+    file.write(reinterpret_cast<const char*>(pcm.data()), static_cast<std::streamsize>(pcm.size() * sizeof(int16_t)));
+    return file.good();
 }
 
-static bool read_audio_result(const MediaResult& result, std::vector<float>& samples, uint32_t& rate, uint32_t& channels) {
-    if (!result)
+static uint16_t read_le16(const uint8_t* data) {
+    return static_cast<uint16_t>(data[0]) |
+           (static_cast<uint16_t>(data[1]) << 8);
+}
+
+static uint32_t read_le32(const uint8_t* data) {
+    return static_cast<uint32_t>(data[0]) |
+           (static_cast<uint32_t>(data[1]) << 8) |
+           (static_cast<uint32_t>(data[2]) << 16) |
+           (static_cast<uint32_t>(data[3]) << 24);
+}
+
+/** Loads a WAV file from disk and delegates decoding to load_wav_from_memory(). */
+bool load_wav_from_file(const std::string& path,
+                        std::vector<float>& interleaved_samples,
+                        uint32_t& sample_rate,
+                        uint32_t& channels) {
+    std::ifstream file(fs::u8path(path), std::ios::binary);
+    if (!file) {
+        interleaved_samples.clear();
+        sample_rate = 0;
+        channels    = 0;
         return false;
-    const auto* tensor  = sd_dgl_result_tensor(result.get(), "samples");
-    int64_t sample_rate = 0;
-    if (!tensor || sd_dgl_value_get_int(sd_dgl_value_field(sd_dgl_result_root(result.get()), "sample_rate"), &sample_rate) != SD_STATUS_OK)
+    }
+    file.seekg(0, std::ios::end);
+    const std::streamoff file_size = file.tellg();
+    file.seekg(0, std::ios::beg);
+    if (file_size < 0) {
+        interleaved_samples.clear();
+        sample_rate = 0;
+        channels    = 0;
         return false;
-    const auto* first = static_cast<const float*>(sd_tensor_data(tensor));
-    const auto count  = sd_tensor_byte_size(tensor) / sizeof(*first);
-    if (!count)
+    }
+    std::vector<uint8_t> buffer(static_cast<size_t>(file_size));
+    if (file_size > 0 && !file.read(reinterpret_cast<char*>(buffer.data()), file_size)) {
+        interleaved_samples.clear();
+        sample_rate = 0;
+        channels    = 0;
         return false;
-    samples.assign(first, first + count);
-    rate     = uint32_t(sample_rate);
-    channels = uint32_t(sd_tensor_dim(tensor, 0));
+    }
+    return load_wav_from_memory(buffer.data(), buffer.size(), interleaved_samples, sample_rate, channels);
+}
+
+/** Parses a RIFF/WAVE buffer in place; compares chunk sizes against the remaining
+ * bytes so payload-controlled sizes cannot wrap size_t on 32-bit builds. */
+bool load_wav_from_memory(const uint8_t* data,
+                          size_t size,
+                          std::vector<float>& interleaved_samples,
+                          uint32_t& sample_rate,
+                          uint32_t& channels) {
+    interleaved_samples.clear();
+    sample_rate = 0;
+    channels    = 0;
+
+    if (data == nullptr ||
+        size < 12 ||
+        std::memcmp(data, "RIFF", 4) != 0 ||
+        std::memcmp(data + 8, "WAVE", 4) != 0) {
+        return false;
+    }
+
+    uint16_t audio_format    = 0;
+    uint16_t bits_per_sample = 0;
+    uint16_t block_align     = 0;
+    size_t data_pos          = SIZE_MAX;
+    uint32_t data_size       = 0;
+
+    size_t pos = 12;
+    while (pos + 8 <= size) {
+        uint32_t chunk_size    = read_le32(data + pos + 4);
+        size_t chunk_data_pos  = pos + 8;
+        const size_t remaining = size - chunk_data_pos;  // safe: chunk_data_pos <= size
+        // Chunk sizes come from the payload, so compare against the remaining bytes
+        // instead of adding them to offsets (avoids size_t wrap on 32-bit builds).
+        const bool data_fits = static_cast<size_t>(chunk_size) <= remaining;
+
+        if (std::memcmp(data + pos, "fmt ", 4) == 0) {
+            if (chunk_size < 16 || !data_fits) {
+                return false;
+            }
+            audio_format    = read_le16(data + chunk_data_pos);
+            channels        = read_le16(data + chunk_data_pos + 2);
+            sample_rate     = read_le32(data + chunk_data_pos + 4);
+            block_align     = read_le16(data + chunk_data_pos + 12);
+            bits_per_sample = read_le16(data + chunk_data_pos + 14);
+            if (audio_format == 0xfffe && chunk_size >= 40) {
+                audio_format = read_le16(data + chunk_data_pos + 24);
+            }
+        } else if (std::memcmp(data + pos, "data", 4) == 0) {
+            data_pos  = chunk_data_pos;
+            data_size = chunk_size;
+        }
+        // Only advance past a chunk whose size and pad byte fully fit (keeps the sum
+        // overflow-free); a chunk truncated at the buffer end terminates the walk.
+        const bool chunk_fits = data_fits && ((chunk_size & 1) == 0 || static_cast<size_t>(chunk_size) < remaining);
+        pos                   = chunk_fits ? chunk_data_pos + static_cast<size_t>(chunk_size) + (chunk_size & 1) : size;
+    }
+
+    const uint32_t bytes_per_sample = (bits_per_sample + 7) / 8;
+    if (data_pos == SIZE_MAX || data_size == 0 || channels == 0 || sample_rate == 0 ||
+        block_align == 0 || bytes_per_sample == 0 || block_align < channels * bytes_per_sample ||
+        (audio_format != 1 && audio_format != 3)) {
+        return false;
+    }
+
+    const uint64_t frame_count = data_size / block_align;
+    if (frame_count == 0 || frame_count > SIZE_MAX / channels) {
+        return false;
+    }
+    if (static_cast<size_t>(data_size) > size - data_pos) {
+        return false;
+    }
+    const uint8_t* pcm = data + data_pos;
+
+    interleaved_samples.resize(static_cast<size_t>(frame_count * channels));
+    for (uint64_t frame = 0; frame < frame_count; ++frame) {
+        const uint8_t* frame_data = pcm + frame * block_align;
+        for (uint32_t channel = 0; channel < channels; ++channel) {
+            const uint8_t* sample_data = frame_data + channel * bytes_per_sample;
+            float sample               = 0.0f;
+            if (audio_format == 3 && bits_per_sample == 32) {
+                std::memcpy(&sample, sample_data, sizeof(sample));
+            } else if (audio_format == 3 && bits_per_sample == 64) {
+                double value;
+                std::memcpy(&value, sample_data, sizeof(value));
+                sample = static_cast<float>(value);
+            } else if (audio_format == 1 && bits_per_sample == 8) {
+                sample = (static_cast<int>(sample_data[0]) - 128) / 128.0f;
+            } else if (audio_format == 1 && bits_per_sample == 16) {
+                sample = static_cast<int16_t>(read_le16(sample_data)) / 32768.0f;
+            } else if (audio_format == 1 && bits_per_sample == 24) {
+                int32_t value = static_cast<int32_t>(sample_data[0]) |
+                                (static_cast<int32_t>(sample_data[1]) << 8) |
+                                (static_cast<int32_t>(sample_data[2]) << 16);
+                if ((value & 0x800000) != 0) {
+                    value |= ~0xffffff;
+                }
+                sample = value / 8388608.0f;
+            } else if (audio_format == 1 && bits_per_sample == 32) {
+                int32_t value = static_cast<int32_t>(read_le32(sample_data));
+                sample        = value / 2147483648.0f;
+            } else {
+                interleaved_samples.clear();
+                return false;
+            }
+            interleaved_samples[static_cast<size_t>(frame * channels + channel)] = sample;
+        }
+    }
     return true;
-}
-
-bool load_audio_from_file(const std::string& path, std::vector<float>& samples, uint32_t& rate, uint32_t& channels) {
-    const auto input = media_path_input(path.c_str());
-    return read_audio_result(run_media("fn main(path) { return audio::load(path) }", &input, 1), samples, rate, channels);
-}
-
-bool load_audio_from_memory(const uint8_t* data, size_t size, std::vector<float>& samples, uint32_t& rate, uint32_t& channels) {
-    const auto input = bytes_input("data", data, size);
-    return read_audio_result(run_media("fn main(data) { return audio::decode(data) }", &input, 1), samples, rate, channels);
 }

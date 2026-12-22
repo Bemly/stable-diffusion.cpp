@@ -15,8 +15,7 @@
 #include "core/ggml_graph_cut.h"
 #include "core/runner_cache.h"
 #include "core/tensor.hpp"
-#include "weights/capacity.h"
-#include "weights/device_residency_manager.h"
+#include "device_residency_manager.h"
 
 namespace sd {
     struct ComputeTask {
@@ -28,16 +27,12 @@ namespace sd {
         std::vector<std::pair<ggml_tensor*, std::string>> debug_tensors;
         int n_threads  = 1;
         bool no_return = false;
-        // The caller retries capacity failures with less work, so they are not logged as errors.
-        bool capacity_failure_recoverable = false;
         std::function<bool()> read_outputs;
     };
 
     struct ComputeResult {
         ggml_status status = GGML_STATUS_FAILED;
         Tensor<float> output;
-        std::string device_memory_error;
-        AllocStatus failure = AllocStatus::Failed;
     };
 
     class ExecutionSession {
@@ -73,9 +68,7 @@ namespace sd {
 
         RunnerCache& cache() { return cache_; }
         bool started() const { return started_; }
-        bool can_segment_graph() const { return segmented_compute_ && extra_backends_.empty(); }
         size_t compute_bytes() const { return workspace_.bytes(backend_); }
-        size_t max_backend_bytes() const { return max_backend_bytes_; }
         void clear_plan_cache() { plan_cache_.graph_cut_plans.clear(); }
         void set_max_backend_bytes(size_t bytes) { max_backend_bytes_ = bytes; }
         void set_layer_split_enabled(bool enabled);
@@ -83,15 +76,17 @@ namespace sd {
         void set_runtime_backends(const std::vector<ggml_backend_t>& backends);
     };
 
-    class ExecutionEngine final : public weights::RuntimeMemory {
+    class ExecutionEngine {
         friend class GraphExecution;
 
         std::map<uintptr_t, std::unique_ptr<ExecutionSession>> sessions_;
+        DeviceResidencyManager* manager_;
 
         void sync_residency(ExecutionSession& session);
 
     public:
-        ExecutionEngine() = default;
+        explicit ExecutionEngine(DeviceResidencyManager* manager = nullptr)
+            : manager_(manager) {}
         ~ExecutionEngine();
         ExecutionSession& create_session(ggml_backend_t backend, const std::shared_ptr<DeviceResidencyManager>& manager);
         void release_session(ExecutionSession& session);
@@ -99,11 +94,13 @@ namespace sd {
         void end(ExecutionSession& session);
         void clear_cache(ExecutionSession& session);
         void discard_graph(ExecutionSession& session);
+        bool ensure_capacity(DeviceResidencyManager& manager,
+                             const DeviceMemoryRequest& request,
+                             const std::vector<ggml_tensor*>& required_params,
+                             const std::vector<std::vector<ggml_tensor*>>& preferred_eviction_order,
+                             const std::vector<ggml_tensor*>& protected_params);
         // Graphs, input data and output callbacks remain borrowed until execute returns.
         ComputeResult execute(ExecutionSession& session, const ComputeTask& task);
-
-        size_t idle_workspace_bytes(uintptr_t owner_id, ggml_backend_t backend) const override;
-        bool release_idle_workspaces(uintptr_t owner_id, const std::function<bool()>& fits) override;
     };
 }
 

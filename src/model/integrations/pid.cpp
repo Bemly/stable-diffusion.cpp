@@ -11,6 +11,7 @@ static bool build_pid(const sd::model_builders::Context& ctx, const TokenizerCon
     result.conditioner             = std::make_shared<LLMEmbedder>(ctx.backends.runtime_backend(SDBackendModule::TE),
                                                                    tensor_storage_map,
                                                                    version,
+                                                                   "",
                                                                    false,
                                                                    weight_manager,
                                                                    tokenizers);

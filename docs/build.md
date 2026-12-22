@@ -1,7 +1,5 @@
 # Build from scratch
 
-CMake 3.16 or later is required.
-
 ## Get the Code
 
 ```shell
@@ -99,22 +97,6 @@ mkdir build && cd build
 cmake .. -DSD_USE_SYSTEM_WEBP=ON -DSD_USE_SYSTEM_WEBM=ON
 cmake --build . --config Release
 ```
-
-## OpenSSL support
-
-`SD_OPENSSL` defaults to `ON`. CMake detects the OpenSSL 3 development libraries
-and enables DGL HTTPS downloads in `sd-cli` and `sd-server` when available.
-Install OpenSSL before configuring, or set `OPENSSL_ROOT_DIR` if it is in a
-custom location. If OpenSSL is unavailable, CMake warns and builds both
-executables with local model support. Use `-DSD_OPENSSL=OFF` to skip detection.
-
-Windows and macOS release builds use `-DSD_BUILD_BORINGSSL=ON` to fetch and
-statically link BoringSSL. This option needs CMake 3.22 or newer and applies when
-`SD_OPENSSL` is enabled. The macOS package includes both arm64 and x86_64.
-Linux release archives and container images link system OpenSSL 3 statically.
-Containers include the CA certificates used to verify HTTPS connections.
-To build locally against static OpenSSL 3, install the matching development
-libraries and configure with `-DOPENSSL_USE_STATIC_LIBS=TRUE`.
 
 ## Build (CPU only)
 
@@ -228,11 +210,6 @@ cmake .. -DSD_METAL=ON
 cmake --build . --config Release
 ```
 
-The Metal backend uses its own kernels for IM2COL, which the VAE convolutions
-use, and for large F32 and F16 copies (CONT and casts) in place of ggml's
-Metal kernels. They produce the same values. Set `SD_METAL_IM2COL_DISABLE=1`
-or `SD_METAL_COPY_DISABLE=1` to use ggml's kernels for comparison.
-
 ## Build with Vulkan
 
 Install Vulkan SDK from https://www.lunarg.com/vulkan-sdk/.
@@ -247,14 +224,6 @@ mkdir build && cd build
 cmake .. -DSD_VULKAN=ON
 cmake --build . --config Release
 ```
-
-Native BF16 matrix multiplication requires a `glslc` that supports
-`GL_EXT_bfloat16` and a GPU driver that exposes BF16 cooperative matrices.
-The Linux x86-64 and Windows x64 release builds use Vulkan SDK 1.4.328.1.
-If CMake reports `GL_EXT_bfloat16 not supported by glslc`, use a fresh build
-directory and pass `-DVulkan_GLSLC_EXECUTABLE="$VULKAN_SDK/bin/glslc"` with
-the SDK environment set up. Check the selected GPU in `sd-cli --list-devices`
-for `bf16: 1`. Builds without native support can still load BF16 weights.
 
 ## Build with OpenCL (for Adreno GPU)
 

@@ -1,6 +1,6 @@
 #include "model_definition.h"
 
-#include "conditioning/llm_conditioner.h"
+#include "conditioning/conditioner.hpp"
 #include "model/diffusion/moss_image.hpp"
 #include "pipeline/model_builders.h"
 

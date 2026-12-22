@@ -103,7 +103,7 @@ available during loading. Model lists are empty when no model is loaded;
 | Method | Endpoint | Response / behavior |
 | --- | --- | --- |
 | GET | `/sdcpp/v1/recipes` | `{recipes: [...], errors: [...]}` |
-| GET | `/sdcpp/v1/model-files` | `{files: [{id, name, category, root, relative_path, path}], errors: [...]}` |
+| GET | `/sdcpp/v1/model-files` | `{files: [{id, name, category, root, relative_path}], errors: [...]}` |
 | POST | `/sdcpp/v1/models/refresh` | Rescan recipes and files; return `{errors: [...]}` |
 | GET | `/sdcpp/v1/models/status` | Current state, recipe, selection, error, loading time and optional revision |
 | POST | `/sdcpp/v1/models/load` | Load the submitted recipe and selection; return status after completion. A load is a no-op returning the current status with `already_loaded: true` only when the state is ready and the fully resolved selection, the complete recipe object, and the resolved component paths all match the active model; a catalog refresh with modified recipe metadata or a retargeted model path therefore reloads even with an unchanged recipe ID and selection |
@@ -135,9 +135,7 @@ The display `name` omits the physical category directory (including aliases such
 as `Stable-diffusion`). Duplicate display paths use the full absolute file path,
 with the source directories before the filename and no hash suffix.
 `root` is an opaque source identifier, and
-`relative_path` is the file path beneath that root. `path` joins the
-`--model-dir` value as configured with `relative_path`, so DGL scripts can load
-the file with it. Duplicate canonical files
+`relative_path` is the file path beneath that root. Duplicate canonical files
 appear only once, using the first root that discovers them. Categories depend
 on directories, never on filename suffixes such as `.vae.safetensors`.
 
@@ -206,14 +204,14 @@ Default-enabled features are `img2img`, `mask_image`, `lora`, `vae_tiling`,
 | `clip_skip` | CLIP Skip |
 | `img2img`, `mask_image` | Image initialization/strength and masks |
 | `ref_images` | Reference image inputs |
-| `ref_videos` | Reference videos as frame arrays or video files |
+| `ref_videos` | Reference videos as frame arrays |
 | `ref_audios` | Standalone reference audio; runtime requires an Audio VAE or Audio Encoder |
 | `ref_video_audios` | Soundtracks paired with reference videos; runtime requires an Audio VAE |
 | `controlnet` | Control image and ControlNet strength |
 | `control_image` | Control image without a separate ControlNet (FLUX Canny/Depth) |
 | `ip_adapter` | IP-Adapter image and strength |
 | `init_image`, `end_image` | Video start/end frames |
-| `control_frames`, `vace` | Video control frames or `control_video`, and VACE strength |
+| `control_frames`, `vace` | Video control frames and VACE strength |
 | `high_noise` | High-noise pass, MoE boundary and high-noise LoRAs |
 | `lora`, `vae_tiling` | LoRA overrides and VAE tiling |
 | `cache`, `cache_unet`, `cache_dit` | Cache panel and architecture-specific algorithms |
@@ -483,7 +481,7 @@ Currently supported top-level request fields:
 | `n` | `integer` | Number of images |
 | `size` | `string` | Format `WIDTHxHEIGHT` |
 | `output_format` | `string` | `png`, `jpeg`, or `webp` |
-| `output_compression` | `integer` | Range is clamped to `0..100`; `webp` at 100 is lossless |
+| `output_compression` | `integer` | Range is clamped to `0..100` |
 
 Native extension fields:
 
@@ -806,8 +804,8 @@ Field types:
 the elapsed generation time in seconds, including output encoding and excluding
 queue time.
 
-`progress` is available independently of the preview setting for image, video,
-and local DGL jobs. Continue polling until `status` is terminal: a sampling pass
+`progress` is available independently of the preview setting, for both image
+and video jobs. Continue polling until `status` is terminal: a sampling pass
 can finish before decoding, ADetailer, or output encoding finishes.
 
 | Field | Type | Notes |
@@ -817,8 +815,7 @@ can finish before decoding, ADetailer, or output encoding finishes.
 | `progress.pass` | `integer` | Sampling pass number within the job; zero before sampling |
 | `progress.completed` | `integer \| null` | Completed units in the current stage/pass |
 | `progress.total` | `integer \| null` | Actual total units, or null when unknown |
-| `progress.unit` | `string \| null` | `steps` for sampling, `images` for image output encoding, `bytes` for model downloads; null when uncounted |
-| `progress.rate` | `number \| null` | Smoothed download speed in bytes per second while `unit` is `bytes`. It excludes bytes reused from checkpoints and is null before the first measurement, when no data has arrived for 3 seconds, and for other stages. |
+| `progress.unit` | `string \| null` | `steps` for sampling, `images` for image output encoding; null when uncounted |
 | `progress.stage_elapsed_ms` | `integer` | Elapsed time in the current stage/detail/pass |
 | `progress.elapsed_ms` | `integer` | Job execution time, excluding queue time; zero before execution |
 
@@ -875,10 +872,7 @@ The preview is updated in place as sampling progresses; poll `GET /sdcpp/v1/jobs
 
 #### `GET /sdcpp/v1/capabilities`
 
-Returns frontend-friendly capability metadata. HTTP 200 means the server can
-answer requests, even if no model is configured. With a command-line model
-and `--eager-load`, this endpoint becomes reachable after startup loading
-finishes. It does not report weight residency or guarantee a warm first inference.
+Returns frontend-friendly capability metadata.
 
 The mode-aware fields are the primary interface. The top-level compatibility fields are deprecated mirrors kept for older clients.
 
@@ -901,8 +895,6 @@ Top-level fields:
 | `upscalers` | `array<object>` | Available highres upscalers, built-in and model-backed |
 | `upscale` | `boolean` | Whether a compatible RGB ESRGAN model is available for `POST /sdcpp/v1/upscale` |
 | `preview_modes` | `array<string>` | Available preview modes, e.g. `["none", "proj", "tae", "vae"]` |
-| `media_view` | `boolean` | Whether the media view endpoint is enabled |
-| `media_output` | `object`, optional | Configured output directory spellings in `paths` for matching DGL paths in the editor. `case_insensitive` is `true` on Windows. Omitted for the default directory or when media view is disabled. |
 | `limits` | `object` | Shared queue and size limits |
 
 `model`
@@ -1032,8 +1024,6 @@ LTX and Wan preserve causal state between temporal tiles. Hunyuan Video and TAEH
 
 `vid_gen`-specific default fields:
 
-High-noise defaults are included when the configured model has a high-noise stage.
-
 | Field | Type |
 | --- | --- |
 | `video_frames` | `integer` |
@@ -1042,9 +1032,19 @@ High-noise defaults are included when the configured model has a high-noise stag
 | `moe_boundary` | `number` |
 | `vace_strength` | `number` |
 | `high_noise_sample_params` | `object` |
-| `high_noise_sample_params.scheduler` | `string \| null` |
-| `high_noise_sample_params.sample_steps` | `integer \| null` |
+| `high_noise_sample_params.scheduler` | `string` |
+| `high_noise_sample_params.sample_method` | `string` |
+| `high_noise_sample_params.sample_steps` | `integer` |
+| `high_noise_sample_params.eta` | `number \| null` |
+| `high_noise_sample_params.shifted_timestep` | `integer` |
 | `high_noise_sample_params.flow_shift` | `number \| null` |
+| `high_noise_sample_params.guidance.txt_cfg` | `number` |
+| `high_noise_sample_params.guidance.img_cfg` | `number \| null` |
+| `high_noise_sample_params.guidance.distilled_guidance` | `number` |
+| `high_noise_sample_params.guidance.slg.layers` | `array<integer>` |
+| `high_noise_sample_params.guidance.slg.layer_start` | `number` |
+| `high_noise_sample_params.guidance.slg.layer_end` | `number` |
+| `high_noise_sample_params.guidance.slg.scale` | `number` |
 
 Fields returned in `features_by_mode.img_gen`:
 
@@ -1160,12 +1160,11 @@ Notes:
 
 #### `POST /sdcpp/v1/jobs/{id}/cancel`
 
-Cancels a queued image, video, or DGL job immediately, or requests interruption
-if it is already running. No request body is required. A running job returns
-`200 OK` with `cancel_requested: true` and remains `generating` until it reaches
-a cancellation checkpoint. Poll `GET /sdcpp/v1/jobs/{id}` for the final status.
-Cancelled jobs have no result. Repeated cancellation requests are safe and
-return the current status of terminal jobs.
+Cancels a queued job immediately, or requests interruption of a generating image or
+video job. A generating job returns `200 OK` with `cancel_requested: true` and
+remains `generating` until execution stops at a cancellation checkpoint. Continue
+polling until its status becomes `cancelled`. Cancelled jobs have no result.
+Repeated cancellation requests are safe; terminal jobs are returned unchanged.
 
 Typical status codes:
 
@@ -1355,7 +1354,7 @@ Sampling fields:
 | --- | --- |
 | `sample_params.scheduler` | `string` |
 | `sample_params.sample_method` | `string` |
-| `sample_params.sample_steps` | `integer \| null` |
+| `sample_params.sample_steps` | `integer` |
 | `sample_params.eta` | `number` |
 | `sample_params.shifted_timestep` | `integer` |
 | `sample_params.custom_sigmas` | `array<number>` |
@@ -1367,10 +1366,6 @@ Sampling fields:
 | `sample_params.guidance.slg.layer_start` | `number` |
 | `sample_params.guidance.slg.layer_end` | `number` |
 | `sample_params.guidance.slg.scale` | `number` |
-
-An explicit `null` for `sample_params.sample_steps` clears the inherited step
-setting. When custom sigmas are active, their count minus one sets the number of
-steps in the schedule.
 
 Other native fields:
 
@@ -1408,8 +1403,6 @@ HTTP-only output fields:
 | --- | --- |
 | `output_format` | `string` |
 | `output_compression` | `integer` |
-
-`webp` at `output_compression` 100, the default, is encoded losslessly; lower values give lossy WebP. `png` is always lossless and `jpeg` always lossy.
 
 ### Optional Field Handling
 
@@ -1572,17 +1565,40 @@ Example:
     "sample_method": "euler",
     "sample_steps": 28,
     "eta": 1.0,
+    "shifted_timestep": 0,
     "custom_sigmas": [],
     "flow_shift": 0.0,
     "guidance": {
       "txt_cfg": 7.0,
       "img_cfg": 7.0,
-      "distilled_guidance": 3.5
+      "distilled_guidance": 3.5,
+      "slg": {
+        "layers": [7, 8, 9],
+        "layer_start": 0.01,
+        "layer_end": 0.2,
+        "scale": 0.0
+      }
     }
   },
 
   "high_noise_sample_params": {
-    "sample_steps": -1
+    "scheduler": "discrete",
+    "sample_method": "euler",
+    "sample_steps": -1,
+    "eta": 1.0,
+    "shifted_timestep": 0,
+    "flow_shift": 0.0,
+    "guidance": {
+      "txt_cfg": 7.0,
+      "img_cfg": 7.0,
+      "distilled_guidance": 3.5,
+      "slg": {
+        "layers": [7, 8, 9],
+        "layer_start": 0.01,
+        "layer_end": 0.2,
+        "scale": 0.0
+      }
+    }
   },
 
   "lora": [],
@@ -1648,26 +1664,6 @@ Frame ordering rules:
 - `control_frames[]` order is the conditioning frame order
 - `control_frames[]` is preserved in request order
 
-### Video File Inputs
-
-`control_video` and each item of `ref_videos` can be a video file instead of
-frames: a raw base64 string or a data URL such as `data:video/webm;base64,...`.
-The server reads the same formats as `video::load`: AVI with RGB or MJPEG
-frames, animated WebP, and WebM whose VP8 frames are all keyframes, plus formats
-such as H.264 MP4 through the
-[FFmpeg fallback](../../docs/dgl.md#ffmpeg-fallback) when it is available.
-
-- `control_video` is sampled at `fps` (default 16) and keeps at most the
-  frame count the model generates for `video_frames` (default 6) after its
-  alignment; Wan, for example, aligns 6 to 9. It replaces `control_frames`,
-  which is then not read.
-- A `ref_videos` file is sampled at 24 fps. Its soundtrack is used when
-  `ref_video_audios` has no entry at the same index. A soundtrack the built-in
-  readers do not support, such as MP3 in an AVI, needs FFmpeg and otherwise
-  fails the request. A WAV in `ref_video_audios` at that index is used instead,
-  and the file's soundtrack is not decoded.
-- A file that cannot be decoded fails the request.
-
 If omitted or null:
 
 - single-image fields map to an empty `sd_image_t`
@@ -1702,8 +1698,6 @@ Image and frame fields:
 | `end_image` | `string \| null` |
 | `ref_images` | `array<string>` |
 | `control_frames` | `array<string>` |
-| `control_video` | `string \| null` |
-| `ref_videos` | `array<array<string> \| string>` |
 
 LoRA fields:
 
@@ -1721,19 +1715,34 @@ Sampling fields:
 | `sample_params.sample_method` | `string` |
 | `sample_params.sample_steps` | `integer` |
 | `sample_params.eta` | `number` |
+| `sample_params.shifted_timestep` | `integer` |
 | `sample_params.custom_sigmas` | `array<number>` |
 | `sample_params.flow_shift` | `number` |
 | `sample_params.guidance.txt_cfg` | `number` |
 | `sample_params.guidance.img_cfg` | `number` |
 | `sample_params.guidance.distilled_guidance` | `number` |
+| `sample_params.guidance.slg.layers` | `array<integer>` |
+| `sample_params.guidance.slg.layer_start` | `number` |
+| `sample_params.guidance.slg.layer_end` | `number` |
+| `sample_params.guidance.slg.scale` | `number` |
 
 High-noise sampling fields:
 
 | Field | Type |
 | --- | --- |
 | `high_noise_sample_params.scheduler` | `string` |
+| `high_noise_sample_params.sample_method` | `string` |
 | `high_noise_sample_params.sample_steps` | `integer` |
+| `high_noise_sample_params.eta` | `number` |
+| `high_noise_sample_params.shifted_timestep` | `integer` |
 | `high_noise_sample_params.flow_shift` | `number` |
+| `high_noise_sample_params.guidance.txt_cfg` | `number` |
+| `high_noise_sample_params.guidance.img_cfg` | `number` |
+| `high_noise_sample_params.guidance.distilled_guidance` | `number` |
+| `high_noise_sample_params.guidance.slg.layers` | `array<integer>` |
+| `high_noise_sample_params.guidance.slg.layer_start` | `number` |
+| `high_noise_sample_params.guidance.slg.layer_end` | `number` |
+| `high_noise_sample_params.guidance.slg.scale` | `number` |
 
 Other native fields:
 
@@ -1768,15 +1777,13 @@ Allowed `output_format` values:
 - `webm`
 - `webp`
 - `avi`
-- `mp4` with FFmpeg
 
 Output format behavior:
 
-- `output_format` defaults to the first available video format
+- `output_format` defaults to `webm`
 - `webp` means animated WebP
 - `avi` means MJPG AVI
-- `webm` uses built-in WebM support when available and otherwise requires FFmpeg
-- `mp4` uses FFmpeg and returns fragmented H.264/AAC MP4
+- `webm` requires the server to be built with WebM support; otherwise the request returns `400`
 
 ### Result Payload
 
@@ -1797,7 +1804,6 @@ Expected MIME types:
 | `webm` | `video/webm` |
 | `webp` | `image/webp` |
 | `avi` | `video/x-msvideo` |
-| `mp4` | `video/mp4` |
 
 ### Optional Field Handling
 
@@ -1811,7 +1817,10 @@ When omitted, backend defaults apply to these fields:
 - `sample_params.flow_shift`
 - `sample_params.guidance.img_cfg`
 - `high_noise_sample_params.scheduler`
+- `high_noise_sample_params.sample_method`
+- `high_noise_sample_params.eta`
 - `high_noise_sample_params.flow_shift`
+- `high_noise_sample_params.guidance.img_cfg`
 
 `high_noise_sample_params` may also be omitted entirely.
 

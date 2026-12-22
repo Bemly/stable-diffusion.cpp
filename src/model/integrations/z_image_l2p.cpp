@@ -11,6 +11,7 @@ static bool build_z_image_l2p(const sd::model_builders::Context& ctx, const Toke
     result.conditioner             = std::make_shared<LLMEmbedder>(ctx.backends.runtime_backend(SDBackendModule::TE),
                                                                    tensor_storage_map,
                                                                    version,
+                                                                   "",
                                                                    false,
                                                                    weight_manager,
                                                                    tokenizers);

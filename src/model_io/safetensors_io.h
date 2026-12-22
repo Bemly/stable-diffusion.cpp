@@ -1,9 +1,7 @@
 #ifndef __SD_MODEL_IO_SAFETENSORS_IO_H__
 #define __SD_MODEL_IO_SAFETENSORS_IO_H__
 
-#include <fstream>
 #include <map>
-#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -11,15 +9,7 @@
 #include "streaming_writer.h"
 #include "tensor_storage.h"
 
-struct SafetensorsTensor {
-    std::ifstream file;
-    std::string dtype;
-    std::vector<int64_t> shape;
-    uint64_t bytes = 0;
-};
-
 bool is_safetensors_file(const std::string& file_path);
-SafetensorsTensor open_safetensors_tensor(const std::string& file_path, const std::optional<std::string>& name);
 bool read_safetensors_file(const std::string& file_path,
                            std::vector<TensorStorage>& tensor_storages,
                            std::string* error                           = nullptr,

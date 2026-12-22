@@ -5,14 +5,15 @@
 #include <codecvt>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iomanip>
+#include <iostream>
 #include <locale>
 #include <map>
 #include <set>
 #include <sstream>
-#include <stdexcept>
 #include <string>
-#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -30,39 +31,26 @@ namespace {
     constexpr int MZ_OK        = 0;
     constexpr int MZ_BUF_ERROR = -5;
 
-    // Server uploads reach these parsers, so bound what small inputs can expand into.
-    constexpr size_t max_decoded_metadata_bytes = 64 * 1024 * 1024;
-    constexpr size_t max_ifd_count              = 64;
-    constexpr uint32_t max_exif_array_values    = 4096;
-
-    // Exif tags may share bytes and payloads may repeat, so tags draw on one
-    // allowance per file rather than on each payload's size.
-    constexpr size_t max_exif_bytes_per_file = 1024 * 1024;
-
-    // Containers can repeat items cheaply (an empty PNG chunk is 12 bytes), so
-    // the report size cannot be left to the input size.
-    constexpr size_t max_metadata_entries = 65536;
-
-    uint16_t read_u16_be(const Bytes& data, size_t offset) {
+    uint16_t read_u16_be(const std::vector<uint8_t>& data, size_t offset) {
         return (static_cast<uint16_t>(data[offset]) << 8) |
                static_cast<uint16_t>(data[offset + 1]);
     }
 
-    uint32_t read_u32_be(const Bytes& data, size_t offset) {
+    uint32_t read_u32_be(const std::vector<uint8_t>& data, size_t offset) {
         return (static_cast<uint32_t>(data[offset]) << 24) |
                (static_cast<uint32_t>(data[offset + 1]) << 16) |
                (static_cast<uint32_t>(data[offset + 2]) << 8) |
                static_cast<uint32_t>(data[offset + 3]);
     }
 
-    uint32_t read_u32_le(const Bytes& data, size_t offset) {
+    uint32_t read_u32_le(const std::vector<uint8_t>& data, size_t offset) {
         return static_cast<uint32_t>(data[offset]) |
                (static_cast<uint32_t>(data[offset + 1]) << 8) |
                (static_cast<uint32_t>(data[offset + 2]) << 16) |
                (static_cast<uint32_t>(data[offset + 3]) << 24);
     }
 
-    uint16_t read_u16_tiff(const Bytes& data, size_t offset, bool little_endian) {
+    uint16_t read_u16_tiff(const std::vector<uint8_t>& data, size_t offset, bool little_endian) {
         if (little_endian) {
             return static_cast<uint16_t>(data[offset]) |
                    (static_cast<uint16_t>(data[offset + 1]) << 8);
@@ -70,7 +58,7 @@ namespace {
         return read_u16_be(data, offset);
     }
 
-    uint32_t read_u32_tiff(const Bytes& data, size_t offset, bool little_endian) {
+    uint32_t read_u32_tiff(const std::vector<uint8_t>& data, size_t offset, bool little_endian) {
         if (little_endian) {
             return static_cast<uint32_t>(data[offset]) |
                    (static_cast<uint32_t>(data[offset + 1]) << 8) |
@@ -80,7 +68,7 @@ namespace {
         return read_u32_be(data, offset);
     }
 
-    int32_t read_i32_tiff(const Bytes& data, size_t offset, bool little_endian) {
+    int32_t read_i32_tiff(const std::vector<uint8_t>& data, size_t offset, bool little_endian) {
         return static_cast<int32_t>(read_u32_tiff(data, offset, little_endian));
     }
 
@@ -110,13 +98,6 @@ namespace {
             oss << " ...";
         }
         return oss.str();
-    }
-
-    void push_entry(json& result, json entry) {
-        auto& entries = result["entries"];
-        if (entries.size() >= max_metadata_entries)
-            throw std::runtime_error("metadata entries exceed the limit");
-        entries.push_back(std::move(entry));
     }
 
     std::string marker_name(uint8_t marker) {
@@ -297,26 +278,42 @@ namespace {
         return oss.str();
     }
 
-    // budget is the decoded byte allowance shared by all chunks of one file.
+    bool read_file(const std::string& path, std::vector<uint8_t>& data, std::string& error) {
+        std::ifstream fin(std::filesystem::u8path(path), std::ios::binary);
+        if (!fin) {
+            error = "failed to open file: " + path;
+            return false;
+        }
+        fin.seekg(0, std::ios::end);
+        std::streampos size = fin.tellg();
+        if (size < 0) {
+            error = "failed to read file size: " + path;
+            return false;
+        }
+        fin.seekg(0, std::ios::beg);
+
+        data.resize(static_cast<size_t>(size));
+        if (!data.empty()) {
+            fin.read(reinterpret_cast<char*>(data.data()), size);
+            if (!fin) {
+                error = "failed to read file: " + path;
+                return false;
+            }
+        }
+        return true;
+    }
+
     bool decompress_zlib(const uint8_t* data,
                          size_t size,
                          std::string& text,
-                         std::string& error,
-                         size_t& budget) {
+                         std::string& error) {
         if (size == 0) {
             text.clear();
             return true;
         }
-        if (budget == 0) {
-            error = "decompressed metadata exceeds the per-file limit";
-            return false;
-        }
 
-        size_t capacity = std::min(budget, std::max<size_t>(256, size * 4));
-        while (true) {
-            // Charge every attempt up front: a failed inflation, such as a bad
-            // checksum after the full output, still costs its expansion work.
-            budget -= capacity;
+        size_t capacity = std::max<size_t>(256, size * 4);
+        for (int attempt = 0; attempt < 8; ++attempt) {
             std::vector<unsigned char> buffer(capacity);
             unsigned long dest_len = static_cast<unsigned long>(buffer.size());
             int status             = mz_uncompress(buffer.data(),
@@ -325,7 +322,6 @@ namespace {
                                                    static_cast<unsigned long>(size));
             if (status == MZ_OK) {
                 text.assign(reinterpret_cast<const char*>(buffer.data()), dest_len);
-                budget += capacity - dest_len;
                 return true;
             }
             if (status != MZ_BUF_ERROR) {
@@ -334,12 +330,11 @@ namespace {
                 error = oss.str();
                 return false;
             }
-            if (budget == 0) {
-                error = "decompressed metadata exceeds the per-file limit";
-        return false;
-    }
-            capacity = std::min(budget, capacity * 2);
+            capacity *= 2;
         }
+
+        error = "zlib decompression exceeded retry budget";
+        return false;
     }
 
     void append_raw_preview(json& entry, const uint8_t* data, size_t size, bool include_raw) {
@@ -348,36 +343,55 @@ namespace {
         }
     }
 
-    json parse_ifd(const Bytes& data,
+    json parse_ifd(const std::vector<uint8_t>& data,
                    size_t tiff_start,
                    uint32_t offset,
                    bool little_endian,
                    const std::string& ifd_name,
                    bool include_raw,
                    std::set<uint32_t>& visited,
-                   size_t& value_budget,
                    std::string& warning);
 
     json parse_exif_tiff(const uint8_t* payload,
                          size_t size,
                          bool include_raw,
-                         size_t& budget,
                          std::string& error);
 
-    bool parse_png(const Bytes& data,
+    bool parse_png(const std::vector<uint8_t>& data,
                    bool include_raw,
                    json& result,
                    std::string& error);
 
-    bool parse_jpeg(const Bytes& data,
+    bool parse_jpeg(const std::vector<uint8_t>& data,
                     bool include_raw,
                     json& result,
                     std::string& error);
 
-    bool parse_webp(const Bytes& data,
+    bool parse_webp(const std::vector<uint8_t>& data,
                     bool include_raw,
                     json& result,
                     std::string& error);
+
+    std::string abbreviate(const std::string& value, bool brief);
+
+    void print_json_value(std::ostream& out,
+                          const std::string& key,
+                          const json& value,
+                          int indent,
+                          bool brief);
+
+    void print_text_report(const std::string& path,
+                           const json& report,
+                           bool include_structural,
+                           bool brief,
+                           std::ostream& out);
+
+    json filter_visible_entries(const json& report, bool include_structural);
+
+    bool build_metadata_report(const std::string& image_path,
+                               bool include_raw,
+                               json& report,
+                               std::string& error);
 
     json parse_exif_user_comment(const uint8_t* data, size_t size) {
         if (size >= 8 && memcmp(data, "ASCII\0\0\0", 8) == 0) {
@@ -409,7 +423,7 @@ namespace {
         }
     }
 
-    json parse_exif_value(const Bytes& data,
+    json parse_exif_value(const std::vector<uint8_t>& data,
                           size_t value_offset,
                           uint16_t tag,
                           uint16_t type,
@@ -540,20 +554,15 @@ namespace {
         return value;
     }
 
-    json parse_ifd(const Bytes& data,
+    json parse_ifd(const std::vector<uint8_t>& data,
                    size_t tiff_start,
                    uint32_t offset,
                    bool little_endian,
                    const std::string& ifd_name,
                    bool include_raw,
                    std::set<uint32_t>& visited,
-                   size_t& value_budget,
                    std::string& warning) {
         if (offset == 0) {
-            return nullptr;
-        }
-        if (visited.size() >= max_ifd_count) {
-            warning = "too many IFDs";
             return nullptr;
         }
         if (!visited.insert(offset).second) {
@@ -579,13 +588,6 @@ namespace {
         std::vector<std::pair<std::string, uint32_t>> subifds;
 
         for (uint16_t i = 0; i < count; ++i) {
-            // Entries share the payload-sized budget with values, so overlapping
-            // tables cannot emit more entries than the payload could hold.
-            if (value_budget < 12) {
-                warning = "Exif entries exceed the decoding limit";
-                break;
-            }
-            value_budget -= 12;
             const size_t entry_offset    = ifd_offset + 2 + static_cast<size_t>(i) * 12;
             const uint16_t tag           = read_u16_tiff(data, entry_offset, little_endian);
             const uint16_t type          = read_u16_tiff(data, entry_offset + 2, little_endian);
@@ -620,13 +622,6 @@ namespace {
                 value_offset = tiff_start + value_pointer;
                 raw_ptr      = data.data() + value_offset;
             }
-            const size_t external_size = total_size <= 4 ? 0 : total_size;
-            if (external_size > value_budget || (type != 2 && type != 7 && value_count > max_exif_array_values)) {
-                tag_json["error"] = "Exif value exceeds the decoding limit";
-                ifd["tags"].push_back(tag_json);
-                continue;
-            }
-            value_budget -= external_size;
 
             tag_json["value"] = parse_exif_value(data,
                                                  value_offset,
@@ -660,7 +655,6 @@ namespace {
                                    child_name,
                                    include_raw,
                                    visited,
-                                   value_budget,
                                    warning);
             if (!child.is_null()) {
                 children.push_back(child);
@@ -678,7 +672,6 @@ namespace {
                                       "IFD1",
                                       include_raw,
                                       visited,
-                                      value_budget,
                                       warning);
             if (!next_ifd.is_null()) {
                 ifd["next_ifd"] = std::move(next_ifd);
@@ -691,9 +684,8 @@ namespace {
     json parse_exif_tiff(const uint8_t* payload,
                          size_t size,
                          bool include_raw,
-                         size_t& budget,
                          std::string& error) {
-        const Bytes data{payload, size};
+        std::vector<uint8_t> data(payload, payload + size);
         json result;
 
         if (data.size() < 8) {
@@ -728,7 +720,6 @@ namespace {
                               "IFD0",
                               include_raw,
                               visited,
-                              budget,
                               warning);
 
         result["byte_order"] = little_endian ? "little_endian" : "big_endian";
@@ -742,7 +733,7 @@ namespace {
         return result;
     }
 
-    bool parse_png(const Bytes& data,
+    bool parse_png(const std::vector<uint8_t>& data,
                    bool include_raw,
                    json& result,
                    std::string& error) {
@@ -755,9 +746,6 @@ namespace {
 
         result["format"]  = "PNG";
         result["entries"] = json::array();
-
-        size_t decoded_budget = max_decoded_metadata_bytes;
-        size_t exif_budget    = max_exif_bytes_per_file;
 
         size_t offset = sizeof(sig);
         while (offset + 12 <= data.size()) {
@@ -814,8 +802,7 @@ namespace {
                     if (decompress_zlib(separator + 2,
                                         static_cast<size_t>(payload + length - (separator + 2)),
                                         text,
-                                        decompress_error,
-                                        decoded_budget)) {
+                                        decompress_error)) {
                         meta["text"] = text;
                     } else {
                         meta["decompression_error"] = decompress_error;
@@ -858,8 +845,7 @@ namespace {
                         if (decompress_zlib(cursor,
                                             static_cast<size_t>(payload + length - cursor),
                                             text,
-                                            decompress_error,
-                                            decoded_budget)) {
+                                            decompress_error)) {
                             meta["text"] = text;
                         } else {
                             meta["decompression_error"] = decompress_error;
@@ -871,7 +857,7 @@ namespace {
                 }
             } else if (type == "eXIf") {
                 std::string exif_error;
-                json meta = parse_exif_tiff(payload, length, include_raw, exif_budget, exif_error);
+                json meta = parse_exif_tiff(payload, length, include_raw, exif_error);
                 if (!meta.empty()) {
                     entry["data"] = std::move(meta);
                 }
@@ -890,8 +876,7 @@ namespace {
                     if (decompress_zlib(separator + 2,
                                         static_cast<size_t>(payload + length - (separator + 2)),
                                         profile,
-                                        decompress_error,
-                                        decoded_budget)) {
+                                        decompress_error)) {
                         meta["profile_size"] = profile.size();
                         if (include_raw) {
                             meta["profile_hex_preview"] =
@@ -936,7 +921,7 @@ namespace {
                 append_raw_preview(entry, payload, length, include_raw);
             }
 
-            push_entry(result, entry);
+            result["entries"].push_back(entry);
             offset += static_cast<size_t>(length) + 4;
 
             if (type == "IEND") {
@@ -948,7 +933,7 @@ namespace {
         return false;
     }
 
-    bool parse_jpeg(const Bytes& data,
+    bool parse_jpeg(const std::vector<uint8_t>& data,
                     bool include_raw,
                     json& result,
                     std::string& error) {
@@ -959,8 +944,6 @@ namespace {
 
         result["format"]  = "JPEG";
         result["entries"] = json::array();
-
-        size_t exif_budget = max_exif_bytes_per_file;
 
         size_t offset = 2;
         while (offset + 1 < data.size()) {
@@ -1029,7 +1012,7 @@ namespace {
             } else if (marker == 0xE1 && payload_size >= 6 &&
                        memcmp(payload, "Exif\0\0", 6) == 0) {
                 std::string exif_error;
-                json meta = parse_exif_tiff(payload + 6, payload_size - 6, include_raw, exif_budget, exif_error);
+                json meta = parse_exif_tiff(payload + 6, payload_size - 6, include_raw, exif_error);
                 if (!meta.empty()) {
                     entry["data"] = std::move(meta);
                 }
@@ -1066,14 +1049,14 @@ namespace {
                 append_raw_preview(entry, payload, payload_size, include_raw);
             }
 
-            push_entry(result, entry);
+            result["entries"].push_back(entry);
             offset += payload_size;
         }
 
         return true;
     }
 
-    bool parse_webp(const Bytes& data,
+    bool parse_webp(const std::vector<uint8_t>& data,
                     bool include_raw,
                     json& result,
                     std::string& error) {
@@ -1086,8 +1069,6 @@ namespace {
 
         result["format"]  = "WEBP";
         result["entries"] = json::array();
-
-        size_t exif_budget = max_exif_bytes_per_file;
 
         size_t offset = 12;
         while (offset + 8 <= data.size()) {
@@ -1126,7 +1107,7 @@ namespace {
                 };
             } else if (raw_type == "EXIF") {
                 std::string exif_error;
-                json meta = parse_exif_tiff(payload, length, include_raw, exif_budget, exif_error);
+                json meta = parse_exif_tiff(payload, length, include_raw, exif_error);
                 if (!meta.empty()) {
                     entry["data"] = std::move(meta);
                 }
@@ -1145,14 +1126,14 @@ namespace {
                 append_raw_preview(entry, payload, length, include_raw);
             }
 
-            push_entry(result, entry);
+            result["entries"].push_back(entry);
             offset += static_cast<size_t>(length) + (length & 1u);
         }
 
         return true;
     }
 
-    static bool parse_avi_chunks(const Bytes& data, size_t offset, size_t end, bool info, bool include_raw, json& result, std::string& error) {
+    static bool parse_avi_chunks(const std::vector<uint8_t>& data, size_t offset, size_t end, bool info, bool include_raw, json& result, std::string& error) {
         while (offset < end) {
             if (end - offset < 8) {
                 error = "truncated AVI chunk header";
@@ -1181,13 +1162,13 @@ namespace {
             } else {
                 append_raw_preview(entry, data.data() + offset, size, include_raw);
             }
-            push_entry(result, std::move(entry));
+            result["entries"].push_back(std::move(entry));
             offset += size + (size & 1u);
         }
         return true;
     }
 
-    static bool parse_avi(const Bytes& data, bool include_raw, json& result, std::string& error) {
+    static bool parse_avi(const std::vector<uint8_t>& data, bool include_raw, json& result, std::string& error) {
         result        = {{"format", "AVI"}, {"entries", json::array()}};
         size_t offset = 0;
         while (offset < data.size()) {
@@ -1209,7 +1190,7 @@ namespace {
         return true;
     }
 
-    static bool read_ebml_uint(const Bytes& data, size_t& offset, size_t end, bool id, uint64_t& value, bool& unknown) {
+    static bool read_ebml_uint(const std::vector<uint8_t>& data, size_t& offset, size_t end, bool id, uint64_t& value, bool& unknown) {
         if (offset == end || data[offset] == 0)
             return false;
         uint8_t mask  = 0x80;
@@ -1233,7 +1214,7 @@ namespace {
                id == 0x1043A770 || id == 0x1254C367;
     }
 
-    static bool parse_webm_elements(const Bytes& data, size_t& offset, size_t end, uint64_t parent, bool unknown_cluster, int depth, bool include_raw, json& result, std::string& error) {
+    static bool parse_webm_elements(const std::vector<uint8_t>& data, size_t& offset, size_t end, uint64_t parent, bool unknown_cluster, int depth, bool include_raw, json& result, std::string& error) {
         if (depth > 16) {
             error = "WebM tag nesting exceeds limit";
             return false;
@@ -1295,7 +1276,7 @@ namespace {
                 if (unknown)
                     entry["unknown_size"] = true;
                 append_raw_preview(entry, data.data() + offset, stop - offset, include_raw);
-                push_entry(result, std::move(entry));
+                result["entries"].push_back(std::move(entry));
             }
             if (container) {
                 if (!parse_webm_elements(data, offset, stop, id, id == 0x1F43B675 && unknown,
@@ -1306,12 +1287,12 @@ namespace {
             }
         }
         if (parent == 0x67C8 && has_text) {
-            push_entry(result, {{"entry_type", "tag"}, {"name", tag_name}, {"metadata_like", true}, {"data", {{"text", tag_text}}}});
+            result["entries"].push_back({{"entry_type", "tag"}, {"name", tag_name}, {"metadata_like", true}, {"data", {{"text", tag_text}}}});
         }
         return true;
     }
 
-    static bool parse_webm(const Bytes& data, bool include_raw, json& result, std::string& error) {
+    static bool parse_webm(const std::vector<uint8_t>& data, bool include_raw, json& result, std::string& error) {
         result        = {{"format", "WEBM"}, {"entries", json::array()}};
         size_t offset = 0;
         if (!parse_webm_elements(data, offset, data.size(), 0, false, 0, include_raw, result, error))
@@ -1324,131 +1305,129 @@ namespace {
         return true;
     }
 
-    static std::string mp4_box_name(const uint8_t* type) {
-        // iTunes item names such as (c)cmt start with the Latin-1 copyright sign.
-        return type[0] == 0xA9 ? "\xC2\xA9" + bytes_to_string(type + 1, type + 4) : bytes_to_string(type, type + 4);
+    std::string abbreviate(const std::string& value, bool brief) {
+        if (!brief || value.size() <= 240) {
+            return value;
+        }
+        return value.substr(0, 240) + "...";
     }
 
-    // QuickTime metadata lists its names in a keys box; ilst items refer to
-    // them by 1-based index in place of an item type.
-    // Each ilst item copies the name of the key it refers to, so a long name
-    // would multiply across items. Real keys are short reverse-DNS names.
-    constexpr size_t max_mp4_key_bytes = 256;
-
-    static bool parse_mp4_keys(const Bytes& data, size_t offset, size_t end, std::vector<std::string>& keys) {
-        if (end - offset < 8)
-            return false;
-        const uint32_t count = read_u32_be(data, offset + 4);
-        offset += 8;
-        for (uint32_t i = 0; i < count; ++i) {
-            const size_t size = end - offset >= 8 ? read_u32_be(data, offset) : 0;
-            if (size < 8 || size > end - offset)
-                return false;
-            // An empty name keeps later indices aligned; items that use it keep their raw type.
-            keys.push_back(size - 8 <= max_mp4_key_bytes ? bytes_to_string(data.data() + offset + 8, data.data() + offset + size) : std::string());
-            offset += size;
+    void print_json_value(std::ostream& out,
+                          const std::string& key,
+                          const json& value,
+                          int indent,
+                          bool brief) {
+        const std::string prefix(indent, ' ');
+        if (value.is_string()) {
+            out << prefix << key << ": " << abbreviate(value.get<std::string>(), brief) << "\n";
+            return;
         }
-        return true;
+        if (value.is_primitive()) {
+            out << prefix << key << ": " << value.dump(-1, ' ', false, json::error_handler_t::replace) << "\n";
+            return;
         }
-
-    static bool parse_mp4_boxes(const Bytes& data, size_t offset, size_t end, const std::string& parent, int depth, bool include_raw, json& result, std::string& error, std::vector<std::string>* keys = nullptr) {
-        if (depth > 16) {
-            error = "MP4 box nesting exceeds limit";
-            return false;
-        }
-        while (offset < end) {
-            if (end - offset < 8) {
-                error = "truncated MP4 box header";
-                return false;
-        }
-            uint64_t size = read_u32_be(data, offset);
-            auto name     = mp4_box_name(data.data() + offset + 4);
-            if (parent == "ilst" && keys) {
-                const uint32_t index = read_u32_be(data, offset + 4);
-                if (index >= 1 && index <= keys->size() && !(*keys)[index - 1].empty())
-                    name = (*keys)[index - 1];
-        }
-            size_t header_size = 8;
-            if (size == 1) {
-                if (end - offset < 16) {
-                    error = "truncated MP4 box header";
-                    return false;
-                }
-                size        = (uint64_t(read_u32_be(data, offset + 8)) << 32) | read_u32_be(data, offset + 12);
-                header_size = 16;
-            } else if (size == 0) {
-                size = end - offset;
-            }
-            if (size < header_size || size > end - offset) {
-                error = "MP4 box exceeds its container";
-                return false;
-            }
-            const size_t payload = offset + header_size;
-            const size_t stop    = offset + static_cast<size_t>(size);
-            if (parent.empty()) {
-                json entry = {{"entry_type", "box"}, {"name", name}, {"length", stop - payload}, {"metadata_like", false}};
-                append_raw_preview(entry, data.data() + payload, std::min<size_t>(stop - payload, 64), include_raw);
-                push_entry(result, std::move(entry));
-            }
-            bool ok = true;
-            if ((parent.empty() && name == "moov") || (parent == "moov" && name == "udta") || (parent == "meta" && name == "ilst")) {
-                ok = parse_mp4_boxes(data, payload, stop, name, depth + 1, include_raw, result, error, keys);
-            } else if (parent == "meta" && name == "keys") {
-                ok = keys && parse_mp4_keys(data, payload, stop, *keys);
-                if (!ok)
-                    error = "invalid MP4 metadata keys";
-            } else if ((parent == "moov" || parent == "udta") && name == "meta") {
-                std::vector<std::string> meta_keys;
-                ok = stop - payload >= 4 && parse_mp4_boxes(data, payload + 4, stop, name, depth + 1, include_raw, result, error, &meta_keys);
-                if (!ok && error.empty())
-                    error = "truncated MP4 meta box";
-            } else if (parent == "ilst") {
-                for (size_t item = payload; item < stop;) {
-                    const size_t item_size = stop - item >= 8 ? read_u32_be(data, item) : 0;
-                    const bool is_data     = item_size >= 8 && memcmp(data.data() + item + 4, "data", 4) == 0;
-                    if (item_size < (is_data ? 16u : 8u) || item_size > stop - item) {
-                        error = "invalid MP4 metadata item";
-                        ok    = false;
-                        break;
+        if (value.is_array()) {
+            out << prefix << key << ":\n";
+            for (const auto& item : value) {
+                if (item.is_string()) {
+                    out << prefix << "  - " << abbreviate(item.get<std::string>(), brief) << "\n";
+                } else if (item.is_primitive()) {
+                    out << prefix << "  - " << item.dump(-1, ' ', false, json::error_handler_t::replace) << "\n";
+                } else {
+                    out << prefix << "  -\n";
+                    for (auto it = item.begin(); it != item.end(); ++it) {
+                        print_json_value(out, it.key(), it.value(), indent + 4, brief);
                     }
-                    if (is_data) {
-                        push_entry(result, {{"entry_type", "tag"},
-                                            {"name", name},
-                                            {"metadata_like", true},
-                                            {"data", {{"text", bytes_to_string(data.data() + item + 16, data.data() + item + item_size)}}}});
-                        break;
-                    }
-                    item += item_size;
                 }
             }
-            if (!ok)
-                return false;
-            offset = stop;
-        }
-        return true;
+            return;
         }
 
-    static bool parse_mp4(const Bytes& data, bool include_raw, json& result, std::string& error) {
-        result = {{"format", "MP4"}, {"entries", json::array()}};
-        return parse_mp4_boxes(data, 0, data.size(), "", 0, include_raw, result, error);
+        out << prefix << key << ":\n";
+        for (auto it = value.begin(); it != value.end(); ++it) {
+            print_json_value(out, it.key(), it.value(), indent + 2, brief);
+        }
     }
 
-    using ContainerParser = bool (*)(const Bytes&, bool, json&, std::string&);
+    void print_text_report(const std::string& path,
+                           const json& report,
+                           bool include_structural,
+                           bool brief,
+                           std::ostream& out) {
+        (void)include_structural;
+        out << "File: " << path << "\n";
+        out << "Format: " << report.value("format", "unknown") << "\n\n";
 
-    ContainerParser find_container_parser(const Bytes& data) {
-        if (data.size() >= 8 && data[0] == 0x89 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G')
-            return parse_png;
-        if (data.size() >= 2 && data[0] == 0xFF && data[1] == 0xD8)
-            return parse_jpeg;
-        if (data.size() >= 12 && memcmp(data.data(), "RIFF", 4) == 0 && memcmp(data.data() + 8, "WEBP", 4) == 0)
-            return parse_webp;
-        if (data.size() >= 12 && memcmp(data.data(), "RIFF", 4) == 0 && memcmp(data.data() + 8, "AVI ", 4) == 0)
-            return parse_avi;
+        const auto& entries = report["entries"];
+        if (entries.empty()) {
+            out << "No metadata entries found.\n";
+            return;
+        }
+
+        for (const auto& entry : entries) {
+            const auto type   = entry.value("entry_type", "");
+            const auto name   = entry.value("name", entry.value("marker", "unknown"));
+            const char* label = type == "chunk" ? "Chunk" : type == "tag"   ? "Tag"
+                                                        : type == "element" ? "Element"
+                                                                            : "Segment";
+            out << label << ": " << name << "\n";
+            for (auto it = entry.begin(); it != entry.end(); ++it) {
+                if (it.key() == "entry_type" || it.key() == "name" || it.key() == "marker" ||
+                    it.key() == "metadata_like") {
+                    continue;
+                }
+                print_json_value(out, it.key(), it.value(), 2, brief);
+            }
+            out << "\n";
+        }
+    }
+
+    json filter_visible_entries(const json& report, bool include_structural) {
+        json filtered = report;
+        if (!filtered.contains("entries") || !filtered["entries"].is_array()) {
+            return filtered;
+        }
+
+        filtered["entries"] = json::array();
+        for (const auto& entry : report["entries"]) {
+            if (!include_structural && !entry.value("metadata_like", false)) {
+                continue;
+            }
+            json visible_entry = entry;
+            visible_entry.erase("metadata_like");
+            filtered["entries"].push_back(std::move(visible_entry));
+        }
+        return filtered;
+    }
+
+    bool build_metadata_report(const std::string& image_path,
+                               bool include_raw,
+                               json& report,
+                               std::string& error) {
+        std::vector<uint8_t> data;
+        if (!read_file(image_path, data, error)) {
+            return false;
+        }
+        if (data.size() >= 8 && data[0] == 0x89 && data[1] == 'P' && data[2] == 'N' &&
+            data[3] == 'G') {
+            return parse_png(data, include_raw, report, error);
+        }
+        if (data.size() >= 2 && data[0] == 0xFF && data[1] == 0xD8) {
+            return parse_jpeg(data, include_raw, report, error);
+        }
+        if (data.size() >= 12 && memcmp(data.data(), "RIFF", 4) == 0 &&
+            memcmp(data.data() + 8, "WEBP", 4) == 0) {
+            return parse_webp(data, include_raw, report, error);
+        }
+
+        if (data.size() >= 12 && memcmp(data.data(), "RIFF", 4) == 0 &&
+            memcmp(data.data() + 8, "AVI ", 4) == 0)
+            return parse_avi(data, include_raw, report, error);
         if (data.size() >= 4 && read_u32_be(data, 0) == 0x1A45DFA3)
-            return parse_webm;
-        if (data.size() >= 8 && memcmp(data.data() + 4, "ftyp", 4) == 0)
-            return parse_mp4;
-        return nullptr;
+            return parse_webm(data, include_raw, report, error);
+
+        error = "unsupported media format; only PNG, JPEG, WebP, AVI, WebM, and Matroska are supported";
+        return false;
     }
 
 }  // namespace

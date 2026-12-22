@@ -4,20 +4,17 @@
 #include <cmath>
 #include <codecvt>
 #include <cstdarg>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <filesystem>
 #include <fstream>
 #include <locale>
-#include <new>
 #include <regex>
 #include <sstream>
 #include <string>
 #include <thread>
 #include <unordered_set>
-#include <utility>
 #include <vector>
 #include "core/ggml_tensor_utils.h"
 #include "runtime/preprocessing.hpp"
@@ -25,6 +22,11 @@
 #if defined(__APPLE__) && defined(__MACH__)
 #include <sys/sysctl.h>
 #include <sys/types.h>
+#endif
+
+#if !defined(_WIN32)
+#include <sys/ioctl.h>
+#include <unistd.h>
 #endif
 
 #include "ggml-backend.h"
@@ -76,7 +78,7 @@ std::string escape_newlines(const std::string& text) {
     return escaped;
 }
 
-std::string sd_vformat(const char* fmt, va_list ap) {
+static std::string sd_vformat(const char* fmt, va_list ap) {
     char small[128];
     va_list ap2;
     va_copy(ap2, ap);
@@ -371,6 +373,17 @@ int32_t sd_get_num_physical_cores() {
     return n_threads > 0 ? (n_threads <= 4 ? n_threads : n_threads / 2) : 4;
 }
 
+static sd_progress_cb_t sd_progress_cb = nullptr;
+void* sd_progress_cb_data              = nullptr;
+
+static sd_preview_info_t sd_preview_info = {};
+static sd_preview_cb_t sd_preview_cb     = nullptr;
+static void* sd_preview_cb_data          = nullptr;
+preview_t sd_preview_mode                = PREVIEW_NONE;
+int sd_preview_interval                  = 1;
+bool sd_preview_denoised                 = true;
+bool sd_preview_noisy                    = false;
+
 static sd_graph_eval_callback_t sd_backend_eval_cb = nullptr;
 static void* sd_backend_eval_cb_data               = nullptr;
 
@@ -387,6 +400,18 @@ std::string utf32_to_utf8(const std::u32string& utf32_str) {
 std::u32string unicode_value_to_utf32(int unicode_value) {
     std::u32string utf32_string = {static_cast<char32_t>(unicode_value)};
     return utf32_string;
+}
+
+static std::string sd_basename(const std::string& path) {
+    size_t pos = path.find_last_of('/');
+    if (pos != std::string::npos) {
+        return path.substr(pos + 1);
+    }
+    pos = path.find_last_of('\\');
+    if (pos != std::string::npos) {
+        return path.substr(pos + 1);
+    }
+    return path;
 }
 
 std::string path_join(const std::string& p1, const std::string& p2) {
@@ -442,18 +467,6 @@ bool validate_tensor_types(sd_type_t type, const char* tensor_type_rules) {
     if (type != SD_TYPE_COUNT && sd_type_to_ggml_type(type) == GGML_TYPE_COUNT) {
         LOG_ERROR("weight type %s is not supported by this ggml build", sd_type_name(type));
         return false;
-    }
-    for (const auto& rule : split_string(SAFE_STR(tensor_type_rules), ',')) {
-        const auto pos = rule.find('=');
-        if (pos == std::string::npos) {
-            continue;
-        }
-        try {
-            std::regex pattern(rule.substr(0, pos));
-        } catch (const std::regex_error& e) {
-            LOG_ERROR("invalid regex in tensor type rule '%s': %s", rule.c_str(), e.what());
-            return false;
-        }
     }
 #ifdef SD_USE_UPSTREAM_GGML
     for (const auto& rule : split_string(SAFE_STR(tensor_type_rules), ',')) {
@@ -554,52 +567,60 @@ bool parse_strict_bool(const std::string& text, bool& value) {
     return false;
 }
 
-static thread_local sd::ProgressScope::Callbacks progress_callbacks{};
-static thread_local bool segment_progress_active = false;
-static thread_local std::shared_ptr<sd::SegmentTransferStats> segment_transfers;
-
-bool sd::compact_segment_logs() {
-    return segment_progress_active;
-}
-
-const std::shared_ptr<sd::SegmentTransferStats>& sd::segment_transfer_stats() {
-    return segment_transfers;
-}
-
-void sd::record_weight_upload(const ggml_tensor* source, const ggml_tensor* destination) {
-    if (segment_transfers && source->buffer && destination->buffer &&
-        ggml_backend_buffer_is_host(source->buffer) &&
-        !ggml_backend_buffer_is_host(destination->buffer)) {
-        segment_transfers->upload_bytes.fetch_add(ggml_nbytes(destination), std::memory_order_relaxed);
+static std::string build_progress_bar(int step, int steps, char progress_char = '=', bool show_head = true) {
+    std::string progress       = "  |";
+    constexpr int max_progress = 50;
+    int32_t current            = 0;
+    if (steps > 0) {
+        current = (int32_t)(std::clamp(step, 0, steps) * 1.f * max_progress / steps);
     }
+    int head_length = (current == max_progress) ? 0 : 1;
+    progress += std::string(current, progress_char) + std::string(head_length, show_head ? '>' : progress_char) + std::string(max_progress - current - head_length, ' ') + "|";
+    return progress;
 }
 
-sd::SegmentTransferScope::SegmentTransferScope(std::shared_ptr<SegmentTransferStats> stats)
-    : previous_(std::exchange(segment_transfers, std::move(stats))) {}
-
-sd::SegmentTransferScope::~SegmentTransferScope() {
-    segment_transfers = std::move(previous_);
-}
-
-sd::SegmentProgressScope::SegmentProgressScope(const char* model, size_t total, bool segmented)
-    : progress_{model, total} {
-    if (segmented && !segment_progress_active && progress_callbacks.segments) {
-        try {
-            transfers_ = std::make_shared<SegmentTransferStats>();
-        } catch (const std::bad_alloc&) {
+static void print_progress_line(int step, int steps, const std::string& speed_text, char progress_char = '=', bool show_head = true, const std::string& eta_text = "") {
+    if (step == 0) {
         return;
     }
-        segment_transfers = transfers_;
-        active_ = segment_progress_active = true;
-    }
+    std::string progress = build_progress_bar(step, steps, progress_char, show_head);
+    int step_width       = static_cast<int>(std::to_string(steps).size());
+    const char* lf       = (step == steps ? "\n" : "");
+    printf("\r%s %*i/%i - %10s%s%s\033[K%s", progress.c_str(), step_width, step, steps, speed_text.c_str(),
+           eta_text.empty() ? "" : " - ETA ", eta_text.c_str(), lf);
+    fflush(stdout);  // for linux
 }
 
-sd::SegmentProgressScope::~SegmentProgressScope() {
-    if (active_) {
-        notify(nullptr);
-        segment_transfers.reset();
-        segment_progress_active = false;
+static int show_eta      = -1;  // -1 - estimate duration, 0 - hide, 1 - show
+static float passed_time = 0.f;
+
+void pretty_progress(int step, int steps, float time) {
+    if (sd_progress_cb) {
+        sd_progress_cb(step, steps, time, sd_progress_cb_data);
+        return;
     }
+    if (step == 0) {
+        show_eta    = -1;  // reinitialize for batch generations
+        passed_time = 0.f;
+        return;
+    }
+    std::string remainder_text = "";
+    if (show_eta && step < steps) {                                     // if timer is not disabled and bar is not filled,
+        if (show_eta == -1 && step)                                     // estimate the total time once, then
+            show_eta = (std::abs(time * steps / step) < 15.f) ? 0 : 1;  // hide the timer if total is less than 15 seconds
+        if (show_eta) {
+            unsigned remainder = (passed_time += time) / step * (steps - step);  // average speed; time*(steps-step) for current
+            remainder_text     = remainder < 3600 ? sd_format("%02u:%02u", remainder / 60, remainder % 60)
+                                                  : sd_format("%u:%02u:%02u", remainder / 3600, (remainder / 60) % 60, remainder % 60);
+        }
+    }
+    const char* unit = "s/it";
+    float speed      = time;
+    if (speed < 1.0f && speed > 0.f) {
+        speed = 1.0f / speed;
+        unit  = "it/s";
+    }
+    print_progress_line(step, steps, sd_format("%.2f%s", speed, unit), '=', true, remainder_text);
 }
 
 void pretty_bytes_progress(int step, int steps, uint64_t bytes_processed, float elapsed_seconds) {
@@ -715,6 +736,37 @@ void sd_set_backend_eval_callback(sd_graph_eval_callback_t cb, void* data) {
     sd_backend_eval_cb_data = data;
 }
 
+void sd_begin_preview_pass(int total_steps) {
+    if (sd_preview_cb != nullptr) {
+        ++sd_preview_info.sample_pass;
+        sd_preview_info.total_steps = total_steps;
+    }
+}
+
+sd_preview_info_t sd_get_preview_info() {
+    return sd_preview_info;
+}
+
+sd_preview_cb_t sd_get_preview_callback() {
+    return sd_preview_cb;
+}
+void* sd_get_preview_callback_data() {
+    return sd_preview_cb_data;
+}
+
+preview_t sd_get_preview_mode() {
+    return sd_preview_mode;
+}
+int sd_get_preview_interval() {
+    return sd_preview_interval;
+}
+bool sd_should_preview_denoised() {
+    return sd_preview_denoised;
+}
+bool sd_should_preview_noisy() {
+    return sd_preview_noisy;
+}
+
 sd_graph_eval_callback_t sd_get_backend_eval_callback() {
     return sd_backend_eval_cb;
 }
@@ -769,47 +821,6 @@ sd::Tensor<float> sd_image_to_tensor(sd_image_t image,
                                        tensor.shape()[3]});
     }
     return tensor;
-}
-
-bool sd::preprocess_canny(sd::Image img, float high_threshold, float low_threshold, float weak, float strong, bool inverse) {
-    float kX[9] = {
-        -1, 0, 1,
-        -2, 0, 2,
-        -1, 0, 1};
-
-    float kY[9] = {
-        1, 2, 1,
-        0, 0, 0,
-        -1, -2, -1};
-
-    sd::Tensor<float> gkernel = gaussian_kernel_tensor(5);
-    sd::Tensor<float> sf_kx({3, 3, 1, 1}, std::vector<float>(kX, kX + 9));
-    sd::Tensor<float> sf_ky({3, 3, 1, 1}, std::vector<float>(kY, kY + 9));
-
-    sd::Tensor<float> image      = sd_image_to_preprocessing_tensor(img);
-    sd::Tensor<float> image_gray = grayscale_tensor(image);
-    image_gray                   = convolve_tensor(image_gray, gkernel, 2);
-    sd::Tensor<float> iX         = convolve_tensor(image_gray, sf_kx, 1);
-    sd::Tensor<float> iY         = convolve_tensor(image_gray, sf_ky, 1);
-    sd::Tensor<float> G          = tensor_hypot(iX, iY);
-    normalize_tensor(&G);
-    sd::Tensor<float> theta = tensor_arctan2(iX, iY);
-    image_gray              = non_max_supression(G, theta);
-    threshold_hystersis(&image_gray, high_threshold, low_threshold, weak, strong);
-
-    const uint32_t color_channels = img.channel == 2 || img.channel == 4 ? img.channel - 1 : img.channel;
-    for (uint32_t iy = 0; iy < img.height; ++iy) {
-        for (uint32_t ix = 0; ix < img.width; ++ix) {
-            float gray = preprocessing_get_4d(image_gray, ix, iy, 0, 0);
-            gray       = inverse ? 1.0f - gray : gray;
-            for (uint32_t c = 0; c < color_channels; ++c) {
-                preprocessing_set_4d(image, gray, ix, iy, c, 0);
-            }
-        }
-    }
-
-    preprocessing_tensor_to_sd_image(image, img.data);
-    return true;
 }
 
 // Constants for means and std
@@ -970,7 +981,7 @@ std::vector<std::pair<std::string, float>> parse_prompt_attention(const std::str
         } else if (text == "]" && !square_brackets.empty()) {
             multiply_range(square_brackets.back(), square_bracket_multiplier);
             square_brackets.pop_back();
-        } else if (text.size() == 2 && text[0] == '\\') {
+        } else if (text == "\\(") {
             res.push_back({text.substr(1), 1.0f});
         } else if (std::regex_search(text, m2, re_break)) {
             res.push_back({"BREAK", -1.0f});

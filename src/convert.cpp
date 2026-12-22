@@ -320,7 +320,7 @@ static bool stream_tensor_data(ModelLoader& model_loader,
     for (auto& worker : workers) {
         worker.join();
     }
-    sd::console_progress_newline();
+    printf("\n");
     if (failed) {
         if (error != nullptr) {
             *error = failure;
@@ -515,7 +515,7 @@ static bool load_model_into_memory(ModelLoader& model_loader,
         LOG_ERROR("failed to set LoRAs for convert");
         return false;
     }
-    if (manager.residency().prepare(all_tensors) != sd::AllocStatus::Success) {
+    if (!manager.prepare_params(all_tensors)) {
         LOG_ERROR("failed to load model into memory for convert");
         return false;
     }

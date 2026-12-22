@@ -4,7 +4,7 @@
 #include <cstring>
 #include <utility>
 
-#include "conditioning/conditioner.h"
+#include "conditioning/conditioner.hpp"
 #include "core/ggml_extend_backend.h"
 #include "core/util.h"
 #include "extensions/generation_extension.h"

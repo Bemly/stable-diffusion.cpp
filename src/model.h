@@ -271,7 +271,10 @@ static inline bool sd_version_is_pid(SDVersion version) {
 }
 
 static inline bool sd_version_is_ideogram4(SDVersion version) {
-    return version == VERSION_IDEOGRAM4 || version == VERSION_IDEOGRAM4_6;
+    if (version == VERSION_IDEOGRAM4) {
+        return true;
+    }
+    return false;
 }
 
 static inline bool sd_version_is_sefi_image(SDVersion version) {

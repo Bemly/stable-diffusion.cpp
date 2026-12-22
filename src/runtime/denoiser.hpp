@@ -914,11 +914,10 @@ struct LogitNormalScheduler : SigmaScheduler {
     float logsnr_max = 18.0f;
 
     bool resolution_aware = true;
-    bool terminal_zero    = true;
 
     float one_minus_t_min, one_minus_t_max;
 
-    void parse_extra_sample_args(int image_seq_len, const char* extra_sample_args, float alpha) {
+    void parse_extra_sample_args(int image_seq_len = 0, const char* extra_sample_args = nullptr) {
         const int known_seq_len = (512 * 512) / (16 * 16);
         if (extra_sample_args) {
             for (const auto& [key, value] : parse_key_value_args(extra_sample_args, "logit-normal scheduler arg")) {
@@ -947,7 +946,7 @@ struct LogitNormalScheduler : SigmaScheduler {
             }
         }
         if (image_seq_len > 0 && resolution_aware) {
-            mean += alpha * std::log(static_cast<float>(image_seq_len) / static_cast<float>(known_seq_len));
+            mean += 0.5f * std::log(static_cast<float>(image_seq_len) / static_cast<float>(known_seq_len));
         }
     }
 
@@ -963,9 +962,13 @@ struct LogitNormalScheduler : SigmaScheduler {
         one_minus_t_max = sigmoid(0.5f * logsnr_min);
     }
 
-    LogitNormalScheduler(int image_seq_len, const char* extra_sample_args, bool ideogram4_6)
-        : mean(ideogram4_6 ? 1.25f : 0.0f), std(ideogram4_6 ? 2.25f : 1.75f), terminal_zero(!ideogram4_6) {
-        parse_extra_sample_args(image_seq_len, extra_sample_args, ideogram4_6 ? 0.25f : 0.5f);
+    LogitNormalScheduler(int image_seq_len = 0, const char* extra_sample_args = nullptr) {
+        mean       = 0.0f;
+        std        = 1.75f;
+        logsnr_min = -15.0f;
+        logsnr_max = 18.0f;
+
+        parse_extra_sample_args(image_seq_len, extra_sample_args);
         // t_min = 1.0f / (1.0f + std::exp(0.5f * logsnr_max));
         one_minus_t_min = sigmoid(0.5f * logsnr_max);
         // t_max = 1.0f / (1.0f + std::exp(0.5f * logsnr_min));
@@ -1091,9 +1094,7 @@ struct LogitNormalScheduler : SigmaScheduler {
 
             sigmas.push_back(sigma);
         }
-        if (terminal_zero) {
         sigmas[n] = 0.0f;
-        }
         return sigmas;
     }
 };
@@ -1179,7 +1180,7 @@ struct Denoiser {
                 break;
             case LOGIT_NORMAL_SCHEDULER: {
                 LOG_INFO("get_sigmas with Logit-Normal scheduler");
-                scheduler = std::make_shared<LogitNormalScheduler>(image_seq_len, extra_sample_args, version == VERSION_IDEOGRAM4_6);
+                scheduler = std::make_shared<LogitNormalScheduler>(image_seq_len, extra_sample_args);
                 break;
             }
             case FLUX2_SCHEDULER: {
@@ -1395,11 +1396,11 @@ struct MingImageFlowDenoiser : DiscreteFlowDenoiser {
         const float factor = std::isfinite(shift) ? shift : resolution_shift;
         std::vector<float> sigmas;
         sigmas.reserve(n + 1);
-        // The upstream grid includes zero. Sample n positive points before appending the single terminal zero.
         for (uint32_t i = 0; i < n; ++i) {
-            const float t = 1.f - static_cast<float>(i) / static_cast<float>(n);
+            const float t = n == 1 ? 1.f : 1.f - static_cast<float>(i) / static_cast<float>(n - 1);
             sigmas.push_back(time_snr_shift(factor, t));
         }
+        // Upstream sets sigma_min to zero before linspace, then appends the terminal zero.
         sigmas.push_back(0.f);
         return sigmas;
     }
@@ -1882,16 +1883,9 @@ static sd::Tensor<float> sample_euler(denoise_cb_t model,
         if (denoised_opt.pred.empty()) {
             return {};
         }
-        const auto& denoised = denoised_opt.pred;
-        const float dt       = sigmas[i + 1] - sigma;
-        if (denoised.shape() != x.shape()) {
-            x += ((x - denoised) / sigma) * dt;
-            continue;
-        }
-        sd::tensor_for_each(x.numel(), [&](int64_t j) {
-            const float d = (x.data()[j] - denoised.data()[j]) / sigma;
-            x.data()[j] += d * dt;
-        });
+        sd::Tensor<float> denoised = std::move(denoised_opt.pred);
+        sd::Tensor<float> d        = (x - denoised) / sigma;
+        x += d * (sigmas[i + 1] - sigma);
     }
     return x;
 }

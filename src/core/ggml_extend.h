@@ -1,9 +1,7 @@
 #ifndef __SD_CORE_GGML_EXTEND_H__
 #define __SD_CORE_GGML_EXTEND_H__
 
-#include <algorithm>
 #include <cstdint>
-#include <functional>
 #include <vector>
 
 #include "core/ggml_extensions.h"
@@ -11,21 +9,6 @@
 #include "ggml.h"
 
 struct GGMLRunnerContext;
-
-// SAGE variants, INT8, SOL, and SPARK use the selected CUDA kernel where supported and flash
-// attention for the remaining layers.
-enum class SDAttentionType {
-    DEFAULT,
-    FLASH,
-    SAGE,
-    INT8,
-    SOL,
-    SPARK,
-    SAGE1,
-    SAGE2,
-    SAGE2_PLUS_PLUS,
-    SAGE3,
-};
 
 constexpr uint32_t GGML_PRECISION_F32_VULKAN = 1u << 0;
 constexpr uint32_t GGML_PRECISION_F32_ROCM   = 1u << 1;
@@ -50,17 +33,6 @@ ggml_tensor* ggml_ext_slice(GGMLRunnerContext* runner_ctx,
                             int64_t start,
                             int64_t end,
                             bool cont = true);
-
-// Keep a producer and its tile-local consumers together up to their final write.
-template <typename Visit>
-void ggml_ext_for_each_token_tile(GGMLRunnerContext* ctx, ggml_tensor* input, int64_t begin, int64_t end, int64_t rows, bool contiguous, Visit&& visit) {
-    GGML_ASSERT(rows > 0 && begin >= 0 && begin <= end && end <= input->ne[1]);
-    for (int64_t start = begin; start < end;) {
-        const int64_t stop = start + std::min(rows, end - start);
-        visit(ggml_ext_slice(ctx, input, 1, start, stop, contiguous), start, stop);
-        start = stop;
-    }
-}
 
 // example: [N, 3*C, H, W] => ([N, C, H, W], [N, C, H, W], [N, C, H, W])
 std::vector<ggml_tensor*> ggml_ext_chunk(GGMLRunnerContext* runner_ctx,
@@ -208,7 +180,7 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
                                     int64_t n_head,
                                     ggml_tensor* mask     = nullptr,
                                     bool skip_reshape     = false,
-                                    SDAttentionType attn_type   = SDAttentionType::DEFAULT,
+                                    bool flash_attn       = false,
                                     float kv_scale        = 1.0f,
                                     bool* used_flash_attn = nullptr,
                                     bool v_view           = false);
@@ -241,56 +213,38 @@ ggml_tensor* ggml_ext_mul_mat_i8_tensorwise(GGMLRunnerContext* runner_ctx,
                                             ggml_tensor* weight_scale,
                                             ggml_tensor* bias,
                                             int group_size,
-                                            ggml_tensor* input_scale    = nullptr,
-                                            ggml_tensor* codebook       = nullptr,
-                                            ggml_tensor* relative_scale = nullptr);
+                                            ggml_tensor* input_scale = nullptr);
 
 ggml_tensor* ggml_ext_quantize_i8_convrot(GGMLRunnerContext* runner_ctx, ggml_tensor* input, int group_size);
 
-inline ggml_sage_attn_mode sd_sage_attn_mode(SDAttentionType type) {
-    switch (type) {
-        case SDAttentionType::SAGE1:
-            return GGML_SAGE_ATTN_1;
-        case SDAttentionType::SAGE2:
-            return GGML_SAGE_ATTN_2;
-        case SDAttentionType::SAGE2_PLUS_PLUS:
-            return GGML_SAGE_ATTN_2_PLUS_PLUS;
-        case SDAttentionType::SAGE3:
-            return GGML_SAGE_ATTN_3;
-        case SDAttentionType::INT8:
-            return GGML_SAGE_ATTN_INT8;
-        default:
-            return GGML_SAGE_ATTN_AUTO;
-    }
-}
+// Packed I8 [K/2, N], low nibble first. W4A8 uses a 16-entry F32 codebook
+// and F8_E4M3 [K/16, N] relative scales. F32 inputs get an explicit quantize node.
+ggml_tensor* ggml_ext_mul_mat_w4_convrot(GGMLRunnerContext* runner_ctx,
+                                         ggml_tensor* weight,
+                                         ggml_tensor* input,
+                                         ggml_tensor* weight_scale,
+                                         ggml_tensor* s_channel,
+                                         ggml_tensor* s_rel,
+                                         ggml_tensor* bias,
+                                         SDW4Kind kind,
+                                         int group_size);
 
-// Q/K/V: F32 or F16 [D, tokens, heads, batch] with contiguous rows and any higher strides.
-// Output: F32 [D, query heads, query tokens, batch]. CUDA-only inference. The optional
-// additive mask is contiguous F16 [key tokens, 1 or query tokens, planes, 1] with its
-// ggml_ext_sage_mask_class result; only the INT8 mode accepts it. v_scale scales V before
-// FP16 conversion and divides the output.
+// Q/K: contiguous F32 [D, tokens, heads, batch], V: contiguous F16 in the same layout.
+// Output: F32 [D, query heads, query tokens, batch]. CUDA-only, unmasked inference.
 ggml_tensor* ggml_ext_sage_attn(GGMLRunnerContext* runner_ctx,
                                 ggml_tensor* q,
                                 ggml_tensor* k,
                                 ggml_tensor* v,
                                 float scale,
-                                ggml_sage_attn_mode mode,
-                                ggml_tensor* mask         = nullptr,
-                                ggml_tensor* mask_classes = nullptr,
-                                float v_scale             = 1.0f);
+                                ggml_sage_attn_mode mode);
 
-// Block classes of a sage attention mask for query blocks of block_rows rows.
-ggml_tensor* ggml_ext_sage_mask_class(GGMLRunnerContext* runner_ctx, ggml_tensor* mask, int32_t block_rows);
-
-// Noncausal Sol-Attn: F32 Q/K/V [128, tokens, heads, batch] with contiguous rows.
-// Output: [128, heads, tokens, batch]. Blocks intersecting the key prefix are evaluated exactly.
+// Noncausal Sol-Attn: contiguous F32 Q/K/V [128, tokens, heads, batch], output [128, heads, tokens, batch].
 ggml_tensor* ggml_ext_sol_attn(GGMLRunnerContext* runner_ctx,
                                ggml_tensor* q,
                                ggml_tensor* k,
                                ggml_tensor* v,
                                float scale,
-                               float tau,
-                               int64_t exact_prefix);
+                               float tau);
 
 // Contiguous F32 Q [D*heads, W*H], K/V [D*kv_heads, W*H*planes].
 // Returns Q's layout, or nullptr when the backend has no compatible kernel.
@@ -339,11 +293,12 @@ ggml_tensor* ggml_ext_linear_w4_convrot(GGMLRunnerContext* runner_ctx,
                                         ggml_tensor* x,
                                         ggml_tensor* w,
                                         ggml_tensor* ws,
+                                        ggml_tensor* sc,
+                                        ggml_tensor* sr,
                                         ggml_tensor* bias,
+                                        SDW4Kind kind,
                                         int group,
-                                        float scale,
-                                        ggml_tensor* codebook = nullptr,
-                                        ggml_tensor* s_rel    = nullptr);
+                                        float scale = 1.f);
 #endif
 
 ggml_tensor* ggml_ext_conv_2d_grouped(GGMLRunnerContext* runner_ctx,

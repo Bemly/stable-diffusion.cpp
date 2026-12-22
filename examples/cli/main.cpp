@@ -7,7 +7,6 @@
 #include <filesystem>
 #include <functional>
 #include <iostream>
-#include <iterator>
 #include <map>
 #include <random>
 #include <regex>
@@ -51,7 +50,7 @@ struct SDCliParams {
 
     preview_t preview_method = PREVIEW_NONE;
     int preview_interval     = 1;
-    std::string preview_path;
+    std::string preview_path = "preview.png";
     int preview_fps          = 16;
     bool preview_noisy       = false;
     bool color               = false;
@@ -71,7 +70,7 @@ struct SDCliParams {
             {"", "--input-frames", "directory of ordered RGB frames for vid_upscale (use -i for a single image)", 0, &input_frames},
             {"-o",
              "--output",
-             "path to write result image to. you can use printf-style %d format specifiers for image sequences (default: ./output.png) (eg. output_%03d.png). Single-file video outputs support .avi, .webm, animated .webp, and .mp4 (FFmpeg)",
+             "path to write result image to. you can use printf-style %d format specifiers for image sequences (default: ./output.png) (eg. output_%03d.png). Single-file video outputs support .avi, .webm, and animated .webp",
              0,
              &output_path},
             {"",
@@ -86,7 +85,7 @@ struct SDCliParams {
              &metadata_format},
             {"",
              "--preview-path",
-             "preview output path (default: preview.png for one frame, preview.avi for multiple frames). Image paths can use %03d for sequential numbering. Multi-frame previews support .avi, .webm, animated .webp, and .mp4 (FFmpeg)",
+             "path to write preview image to (default: ./preview.png). For image generation, the filename can have %03d placeholder for sequential numbering. Multi-frame previews support .avi, .webm, and animated .webp",
              0,
              &preview_path},
             {"",
@@ -110,7 +109,7 @@ struct SDCliParams {
              &output_begin_idx},
             {"",
              "--compression-quality",
-             "compression quality of video and JPEG / WebP images (90 by default, 100 for lossless WebP images)",
+             "compression quality of video and JPEG / WebP images (90 by default)",
              &compression_quality},
         };
 
@@ -165,8 +164,7 @@ struct SDCliParams {
         };
 
         auto on_preview_arg = [&](int argc, const char** argv, int index) {
-            if (++index >= argc || argv[index][0] == '-') {
-                LOG_ERROR("--preview requires a value");
+            if (++index >= argc) {
                 return -1;
             }
             const char* preview = argv[index];
@@ -411,7 +409,7 @@ void step_callback(int step, int frame_count, sd_image_t* image, bool is_noisy, 
     // is_noisy is set to true if the preview corresponds to noisy latents, false if it's denoised latents
     // unused in this app, it will either be always noisy or always denoised here
     if (frame_count == 1) {
-        fs::path path = fs::u8path(cli_params->preview_path.empty() ? "preview.png" : cli_params->preview_path);
+        fs::path path = fs::u8path(cli_params->preview_path);
         if (encoded_image_format_from_path(path.u8string()) == EncodedImageFormat::UNKNOWN)
             path += ".png";
         if (std::regex_search(path.u8string(), format_specifier_regex))
@@ -431,8 +429,6 @@ void step_callback(int step, int frame_count, sd_image_t* image, bool is_noisy, 
             LOG_ERROR("save preview video to '%s' failed", cli_params->preview_path.c_str());
         }
     }
-} catch (const std::exception& error) {
-    LOG_ERROR("preview failed: %s", error.what());
 }
 
 static fs::path get_video_audio_sidecar_path(const SDCliParams& cli_params) {
@@ -447,7 +443,7 @@ static fs::path get_video_audio_sidecar_path(const SDCliParams& cli_params) {
             output_format == EncodedImageFormat::PNG ||
             output_format == EncodedImageFormat::WEBP ||
             ext_lower == ".avi" ||
-            ext_lower == ".webm" || ext_lower == ".mp4") {
+            ext_lower == ".webm") {
             base_path.replace_extension();
         }
     }
@@ -490,7 +486,7 @@ bool save_results(const SDCliParams& cli_params,
             output_format == EncodedImageFormat::PNG ||
             output_format == EncodedImageFormat::WEBP ||
             ext_lower == ".avi" ||
-            ext_lower == ".webm" || ext_lower == ".mp4") {
+            ext_lower == ".webm") {
             base_path.replace_extension();
         }
     }
@@ -663,8 +659,8 @@ int main(int argc, const char* argv[]) {
     ctx_params.conditioning_cache_size = 0;
     SDGenerationParams gen_params;
 
+    sd_set_log_callback(sd_log_cb, (void*)&cli_params);
     parse_args(argc, argv, cli_params, ctx_params, gen_params);
-    const LogCallbackRegistration log_callback(sd_log_cb, &cli_params);
 
     if (cli_params.mode == METADATA) {
         MetadataReadOptions options;
@@ -820,7 +816,6 @@ int main(int argc, const char* argv[]) {
                                                ctx_params.n_threads,
                                                loras.empty() ? nullptr : loras.data(),
                                                (int)loras.size());
-        log_callback.flush();
         if (!success) {
             LOG_ERROR("convert '%s'/'%s' to '%s' failed",
                       ctx_params.model_path.c_str(),
@@ -852,8 +847,8 @@ int main(int argc, const char* argv[]) {
         std::vector<float> samples;
         uint32_t sample_rate = 0;
         uint32_t channels    = 0;
-        if (!load_audio_from_file(path, samples, sample_rate, channels)) {
-            LOG_ERROR("load audio from '%s' failed", path.c_str());
+        if (!load_wav_from_file(path, samples, sample_rate, channels)) {
+            LOG_ERROR("load WAV audio from '%s' failed", path.c_str());
             return false;
         }
         audio.reset(std::move(samples), sample_rate, channels);
@@ -1082,7 +1077,6 @@ int main(int argc, const char* argv[]) {
 
     if (!video_info.empty() && results.count() > 0)
         video_info = results.generation_info(0);
-    log_callback.flush();
     if (!save_results(cli_params, ctx_params, gen_params, results, num_results, generated_audio, video_info)) {
         free_sd_audio(generated_audio);
         return 1;

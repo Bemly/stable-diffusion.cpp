@@ -105,7 +105,7 @@ namespace MOSSImage {
         k                   = Rope::apply_rope(ctx, k, pe, false);
         // Image and text queries see the whole sequence. Reference queries see only references.
         auto attention = [&](ggml_tensor* query, ggml_tensor* key, ggml_tensor* value) {
-            return ggml_ext_attention_ext(ctx, query, key, value, heads, nullptr, true, ctx->attn_type);
+            return ggml_ext_attention_ext(ctx, query, key, value, heads, nullptr, true, ctx->flash_attn_enabled);
         };
         auto body = attention(ggml_ext_slice(ctx, q, 1, 0, ref_start, false), k, v);
         auto refs = attention(ggml_ext_slice(ctx, q, 1, ref_start, tokens, false),
@@ -279,7 +279,7 @@ namespace MOSSImage {
                         tokens += ref.shape()[1] * ref.shape()[0];
                     }
                 }
-                auto pe              = make_input(pe_cache_.get_or_create(pe_key, [&]() {
+                auto pe = make_input(pe_cache_.get_or_create(pe_key, [&]() {
                     Rope::Embedding embedding;
                     embedding.ids.reserve(tokens);
                     auto append_image = [&](int64_t height, int64_t width, float ref_index, float text_position) {

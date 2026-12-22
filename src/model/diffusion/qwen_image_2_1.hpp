@@ -528,7 +528,7 @@ namespace Qwen {
                 cache.prefix_length = layout.prefix_length;
                 if (prefix_cache_type != GGML_TYPE_COUNT) {
                     cache.type = prefix_cache_type;
-                } else if (!prefix_cache_auto_f32 && attn_type == SDAttentionType::FLASH &&
+                } else if (!prefix_cache_auto_f32 && flash_attn_enabled && !sage_attn_enabled &&
                            (attn_scale <= 0.f || attn_scale == 1.f)) {
                     cache.type = GGML_TYPE_F16;
                 }

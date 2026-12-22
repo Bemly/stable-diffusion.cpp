@@ -536,13 +536,6 @@ public:
     std::vector<bool> time_downscale = {true, true, false};
     std::vector<bool> time_upscale   = {false, true, true};
 
-private:
-    bool uses_video_layout(const ggml_tensor* input) const {
-        // LingBot accepts both images (W, H, C, 1) and videos (W, H, T, C), even when T is 1.
-        return sd_version_is_wan(version) || (sd_version_is_lingbot_video(version) && input->ne[3] > 1) ||
-               sd_version_is_hunyuan_video(version) || sd_version_is_ltxav(version);
-    }
-
 public:
     TAEHV(bool decode_only = true, SDVersion version = VERSION_WAN2, bool is_wide = false)
         : decode_only(decode_only), version(version), is_wide(is_wide) {
@@ -571,9 +564,8 @@ public:
 
     ggml_tensor* decode(GGMLRunnerContext* ctx, ggml_tensor* z) {
         auto decoder = std::dynamic_pointer_cast<TinyVideoDecoder>(blocks["decoder"]);
-        const bool permute = uses_video_layout(z) || sd_version_is_minimax_h3(version);
-        if (permute) {
-            // (W, H, T, C) -> (W, H, C, T)
+        if (sd_version_is_wan(version) || sd_version_is_hunyuan_video(version) || sd_version_is_ltxav(version) || sd_version_is_minimax_h3(version)) {
+            // (W, H, C, T) -> (W, H, T, C)
             z = ggml_cont(ctx->ggml_ctx, ggml_permute(ctx->ggml_ctx, z, 0, 1, 3, 2));
         }
         auto result = decoder->forward(ctx, z);
@@ -602,8 +594,8 @@ public:
                                   result->nb[1], result->nb[2], result->nb[3], 0);
         }
 
-        if (permute) {
-            // (W, H, C, T) -> (W, H, T, C)
+        if (sd_version_is_wan(version) || sd_version_is_hunyuan_video(version) || sd_version_is_ltxav(version) || sd_version_is_minimax_h3(version)) {
+            // (W, H, T, C) -> (W, H, C, T)
             result = ggml_cont(ctx->ggml_ctx, ggml_permute(ctx->ggml_ctx, result, 0, 1, 3, 2));
         }
         return result;
@@ -679,8 +671,7 @@ public:
     }
 
     ggml_tensor* encode(GGMLRunnerContext* ctx, ggml_tensor* x) {
-        const bool permute = uses_video_layout(x);
-        if (permute || (sd_version_is_minimax_h3(version) && x->ne[3] > 1)) {
+        if (sd_version_is_wan(version) || sd_version_is_hunyuan_video(version) || sd_version_is_ltxav(version) || (sd_version_is_minimax_h3(version) && x->ne[3] > 1)) {
             // (W, H, T, C) -> (W, H, C, T)
             x = ggml_cont(ctx->ggml_ctx, ggml_permute(ctx->ggml_ctx, x, 0, 1, 3, 2));
         }
@@ -699,7 +690,7 @@ public:
             }
         }
         x = encoder->forward(ctx, x);
-        if (permute) {
+        if (sd_version_is_wan(version) || sd_version_is_hunyuan_video(version) || sd_version_is_ltxav(version)) {
             // (W, H, C, T) -> (W, H, T, C)
             x = ggml_cont(ctx->ggml_ctx, ggml_permute(ctx->ggml_ctx, x, 0, 1, 3, 2));
         }
@@ -776,7 +767,6 @@ struct TinyImageAutoEncoder : public VAE {
         : VAE(version, backend, "tae", weight_manager),
           decode_only(decoder_only),
           taesd(decoder_only, version) {
-        tile_decoder = TileDecoder::Image;
         scale_input = false;
         taesd.init(params_ctx, tensor_storage_map, prefix);
     }
@@ -806,8 +796,9 @@ struct TinyImageAutoEncoder : public VAE {
         return taesd.z_channels;
     }
 
-    ggml_cgraph* build_graph(ggml_tensor* z, bool decode_graph) override {
+    ggml_cgraph* build_graph(const sd::Tensor<float>& z_tensor, bool decode_graph) {
         ggml_cgraph* gf  = ggml_new_graph(compute_ctx);
+        ggml_tensor* z   = make_input(z_tensor);
         auto runner_ctx  = get_context();
         ggml_tensor* out = decode_graph ? taesd.decode(&runner_ctx, z) : taesd.encode(&runner_ctx, z);
         ggml_build_forward_expand(gf, out);
@@ -818,7 +809,7 @@ struct TinyImageAutoEncoder : public VAE {
                                const sd::Tensor<float>& z_tensor,
                                bool decode_graph) override {
         auto get_graph = [&]() -> ggml_cgraph* {
-            return build_graph(make_input(z_tensor), decode_graph);
+            return build_graph(z_tensor, decode_graph);
         };
 
         return restore_trailing_singleton_dims(GGMLRunner::compute(get_graph, n_threads, false), z_tensor.dim());
@@ -838,9 +829,6 @@ struct TinyVideoAutoEncoder : public VAE {
                          std::shared_ptr<RunnerWeightManager> weight_manager = nullptr)
         : VAE(version, backend, "tae", weight_manager),
           decode_only(decoder_only) {
-        // TAEHV keeps channels before time for Qwen images. Its H3 decoder has a separate frame-trimming convention.
-        if (!sd_version_is_minimax_h3(version))
-            tile_decoder = sd_version_is_qwen_image(version) ? TileDecoder::Image : TileDecoder::Video;
         for (auto tensor_storage : tensor_storage_map) {
             if (tensor_storage.first.find(prefix + ".3.conv.6.weight") != std::string::npos) {
                 is_wide = true;
@@ -892,9 +880,10 @@ struct TinyVideoAutoEncoder : public VAE {
         return taehv.z_channels;
     }
 
-    ggml_cgraph* build_graph(ggml_tensor* z, bool decode_graph) override {
+    ggml_cgraph* build_graph(const sd::Tensor<float>& z_tensor, bool decode_graph) {
         ggml_cgraph* gf  = decode_graph && is_wide ? ggml_new_graph_custom(compute_ctx, 4096, false)
                                                    : ggml_new_graph(compute_ctx);
+        ggml_tensor* z   = make_input(z_tensor);
         auto runner_ctx  = get_context();
         ggml_tensor* out = decode_graph ? taehv.decode(&runner_ctx, z) : taehv.encode(&runner_ctx, z);
         ggml_build_forward_expand(gf, out);
@@ -905,7 +894,7 @@ struct TinyVideoAutoEncoder : public VAE {
                                const sd::Tensor<float>& z_tensor,
                                bool decode_graph) override {
         auto get_graph = [&]() -> ggml_cgraph* {
-            return build_graph(make_input(z_tensor), decode_graph);
+            return build_graph(z_tensor, decode_graph);
         };
 
         return restore_trailing_singleton_dims(GGMLRunner::compute(get_graph, n_threads, false), z_tensor.dim());

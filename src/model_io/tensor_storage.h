@@ -13,17 +13,6 @@
 
 #define SD_MAX_DIMS 5
 
-inline int64_t storage_element_count(const int64_t (&ne)[SD_MAX_DIMS]) {
-    for (auto dim : ne) {
-        if (dim == 0)
-            return 0;
-    }
-    int64_t count = 1;
-    for (auto dim : ne)
-        count *= dim;
-    return count;
-}
-
 struct TensorStorage {
     std::string name;
     ggml_type type              = GGML_TYPE_F32;
@@ -56,7 +45,11 @@ struct TensorStorage {
     }
 
     int64_t nelements() const {
-        return storage_element_count(ne);
+        int64_t n = 1;
+        for (int i = 0; i < SD_MAX_DIMS; i++) {
+            n *= ne[i];
+        }
+        return n;
     }
 
     int64_t logical_ne0() const {
@@ -153,7 +146,11 @@ struct TensorWritePlan {
     int n_dims              = 0;
 
     int64_t nelements() const {
-        return storage_element_count(ne);
+        int64_t n = 1;
+        for (int i = 0; i < SD_MAX_DIMS; i++) {
+            n *= ne[i];
+        }
+        return n;
     }
 
     uint64_t nbytes() const {

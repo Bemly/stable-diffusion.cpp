@@ -751,11 +751,6 @@ SD_API const char* sd_version(void);
 // assignment specs. Returns the number of bytes required, excluding the null
 // terminator. Passing nullptr or buffer_size 0 only queries the required size.
 SD_API size_t sd_list_devices(char* buffer, size_t buffer_size);
-// Report the free and total memory in bytes of the device named `device`, a
-// name from sd_list_devices such as CUDA0. The figures come from the backend
-// and may be estimates; both are zero when the backend has none available.
-// Returns false if the device is not found or a pointer is null.
-SD_API bool sd_device_memory(const char* device, size_t* free_bytes, size_t* total_bytes);
 
 // Register comma-separated RPC endpoints (host:port) before listing devices.
 // Repeated endpoints are safe; nullptr or an empty string is a no-op.

@@ -14,9 +14,7 @@
 #include <utility>
 #include <vector>
 
-#include "conditioning/conditioner.h"
-#include "conditioning/textual_inversion.h"
-#include "core/util.h"
+#include "conditioning/conditioner.hpp"
 
 struct ConditioningCacheEntryInfo {
     std::string id;

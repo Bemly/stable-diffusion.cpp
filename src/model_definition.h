@@ -18,8 +18,6 @@ struct ModelSamplingPolicy {
     float default_flow_shift              = std::numeric_limits<float>::infinity();
     sample_method_t default_sample_method = EULER_A_SAMPLE_METHOD;
     scheduler_t default_scheduler         = DISCRETE_SCHEDULER;
-    std::optional<int> default_sample_steps = std::nullopt;
-    std::optional<float> default_txt_cfg    = std::nullopt;
 
     bool probe_v_prediction = false;
 

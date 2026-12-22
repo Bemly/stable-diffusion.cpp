@@ -1,15 +1,14 @@
 #ifndef __SD_CONDITIONING_CONDITIONER_HPP__
 #define __SD_CONDITIONING_CONDITIONER_HPP__
 
+#include <cinttypes>
 #include <cmath>
-#include <functional>
 #include <iomanip>
 #include <iterator>
 #include <limits>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
-#include "conditioning/conditioner.h"
 #include "conditioning/prompt_input.h"
 #include "core/ggml_tensor_utils.h"
 #include "core/image_tensor.h"
@@ -21,6 +20,7 @@
 #include "model/te/llada_image_te.hpp"
 #include "model/te/llm.hpp"
 #include "model/te/ming_image_te.hpp"
+#include "model/te/ph3_image_connector.hpp"
 #include "model/te/t5.hpp"
 #include "model_loader.h"
 #include "tokenizers/sensenova_u1_tokenizer.h"
@@ -247,10 +247,10 @@ struct FrozenCLIPEmbedderWithCustomWords : public Conditioner {
         }
     }
 
-    void for_each_runner(const std::function<void(GGMLRunner&)>& visit) override {
-        visit(*text_model);
+    void set_flash_attention_enabled(bool enabled) override {
+        text_model->set_flash_attention_enabled(enabled);
         if (sd_version_is_sdxl(version)) {
-            visit(*text_model2);
+            text_model2->set_flash_attention_enabled(enabled);
         }
     }
 
@@ -528,7 +528,10 @@ struct FrozenCLIPEmbedderWithCustomWords : public Conditioner {
                         GGML_ASSERT(!pooled.empty());
                     }
                 }
-                chunk_hidden_states = sd::apply_token_weights(std::move(chunk_hidden_states), chunk_weights);
+                int64_t t1 = ggml_time_ms();
+                LOG_VERBOSE("computing condition graph completed, taking %" PRId64 " ms", t1 - t0);
+
+                chunk_hidden_states = apply_token_weights(std::move(chunk_hidden_states), chunk_weights);
 
                 if (zero_out_masked) {
                     chunk_hidden_states.fill_(0.0f);
@@ -762,15 +765,15 @@ struct SD3CLIPEmbedder : public Conditioner {
         }
     }
 
-    void for_each_runner(const std::function<void(GGMLRunner&)>& visit) override {
+    void set_flash_attention_enabled(bool enabled) override {
         if (clip_l) {
-            visit(*clip_l);
+            clip_l->set_flash_attention_enabled(enabled);
         }
         if (clip_g) {
-            visit(*clip_g);
+            clip_g->set_flash_attention_enabled(enabled);
         }
         if (t5) {
-            visit(*t5);
+            t5->set_flash_attention_enabled(enabled);
         }
     }
 
@@ -905,6 +908,7 @@ struct SD3CLIPEmbedder : public Conditioner {
         auto& t5_weights     = token_and_weights[2].second;
 
         size_t chunk_len = 77;
+        int64_t t0       = ggml_time_ms();
         sd::Tensor<float> hidden_states;
         sd::Tensor<float> pooled;
 
@@ -1187,12 +1191,12 @@ struct FluxCLIPEmbedder : public Conditioner {
         }
     }
 
-    void for_each_runner(const std::function<void(GGMLRunner&)>& visit) override {
+    void set_flash_attention_enabled(bool enabled) override {
         if (clip_l) {
-            visit(*clip_l);
+            clip_l->set_flash_attention_enabled(enabled);
         }
         if (t5) {
-            visit(*t5);
+            t5->set_flash_attention_enabled(enabled);
         }
     }
 
@@ -1296,6 +1300,7 @@ struct FluxCLIPEmbedder : public Conditioner {
         auto& t5_tokens      = token_and_weights[1].first;
         auto& t5_weights     = token_and_weights[1].second;
 
+        int64_t t0 = ggml_time_ms();
         sd::Tensor<float> hidden_states;  // [N, n_token, 4096]
         sd::Tensor<float> pooled;         // [768,]
 
@@ -1350,7 +1355,7 @@ struct FluxCLIPEmbedder : public Conditioner {
                     LOG_ERROR("Flux T5 encoding failed at chunk %d/%zu", chunk_idx + 1, chunk_count);
                     return {};
                 }
-                chunk_hidden_states = sd::apply_token_weights(std::move(chunk_hidden_states), chunk_weights);
+                chunk_hidden_states = ::apply_token_weights(std::move(chunk_hidden_states), chunk_weights);
                 if (zero_out_masked) {
                     chunk_hidden_states.fill_(0.0f);
                 }
@@ -1471,9 +1476,9 @@ struct T5CLIPEmbedder : public Conditioner {
         }
     }
 
-    void for_each_runner(const std::function<void(GGMLRunner&)>& visit) override {
+    void set_flash_attention_enabled(bool enabled) override {
         if (t5) {
-            visit(*t5);
+            t5->set_flash_attention_enabled(enabled);
         }
     }
 
@@ -1568,6 +1573,7 @@ struct T5CLIPEmbedder : public Conditioner {
         auto& t5_weights       = std::get<1>(token_and_weights);
         auto& t5_attn_mask_vec = std::get<2>(token_and_weights);
 
+        int64_t t0                     = ggml_time_ms();
         sd::Tensor<float> t5_attn_mask = sd::Tensor<float>::from_vector(t5_attn_mask_vec);
         sd::Tensor<float> hidden_states;
 
@@ -1690,9 +1696,9 @@ struct MiniT2IConditioner : public Conditioner {
         }
     }
 
-    void for_each_runner(const std::function<void(GGMLRunner&)>& visit) override {
+    void set_flash_attention_enabled(bool enabled) override {
         if (t5) {
-            visit(*t5);
+            t5->set_flash_attention_enabled(enabled);
         }
     }
 
@@ -1760,7 +1766,9 @@ struct SenseNovaU1Conditioner : public Conditioner {
         SD_UNUSED(tensors);
     }
 
-    void for_each_runner(const std::function<void(GGMLRunner&)>&) override {}
+    void set_flash_attention_enabled(bool enabled) override {
+        SD_UNUSED(enabled);
+    }
 
     static std::string build_query(const std::string& text, bool is_negative) {
         static const std::string kSystemMessage =
@@ -1867,8 +1875,8 @@ struct AnimaConditioner : public Conditioner {
         llm->get_param_tensors(tensors, "text_encoders.llm");
     }
 
-    void for_each_runner(const std::function<void(GGMLRunner&)>& visit) override {
-        visit(*llm);
+    void set_flash_attention_enabled(bool enabled) override {
+        llm->set_flash_attention_enabled(enabled);
     }
 
     void set_scale_overrides(float linear_scale, float attn_scale) override {
@@ -3520,7 +3528,7 @@ struct MingImageEmbedder : public Conditioner {
     void get_layer_split_param_tensors(std::map<std::string, ggml_tensor*>& tensors) override {
         text_model->get_param_tensors(tensors, prefix);
     }
-    void for_each_runner(const std::function<void(GGMLRunner&)>& visit) override { visit(*text_model); }
+    void set_flash_attention_enabled(bool enabled) override { text_model->set_flash_attention_enabled(enabled); }
     void set_max_graph_vram_bytes(size_t bytes) override { text_model->set_max_graph_vram_bytes(bytes); }
     void set_runtime_backends(const std::vector<ggml_backend_t>& backends) override { text_model->set_runtime_backends(backends); }
     void set_graph_cut_layer_split_enabled(bool enabled) override { text_model->set_graph_cut_layer_split_enabled(enabled); }
@@ -3700,12 +3708,12 @@ struct LLaDAImageEmbedder : public Conditioner {
         llm->get_param_tensor_ops(tensor_ops);
     }
 
-    void for_each_runner(const std::function<void(GGMLRunner&)>& visit) override {
-        visit(*llm);
-        visit(*query_former);
-        visit(*text_projection);
+    void set_flash_attention_enabled(bool enabled) override {
+        llm->set_flash_attention_enabled(enabled);
+        query_former->set_flash_attention_enabled(enabled);
+        text_projection->set_flash_attention_enabled(enabled);
         if (sigvq != nullptr) {
-            visit(*sigvq);
+            sigvq->set_flash_attention_enabled(enabled);
         }
     }
 
