@@ -307,6 +307,13 @@ int main(int argc, const char** argv) {
         LOG_ERROR("sd_ctx_create failed: %s", sd_get_last_error());
         return 1;
     }
+    if (!svr_params.conditioning_cache_dir.empty()) {
+        if (sd_ctx_set_conditioning_cache(models.context.get(), -1, svr_params.conditioning_cache_dir.c_str())) {
+            LOG_INFO("conditioning cache persistence: %s", svr_params.conditioning_cache_dir.c_str());
+        } else {
+            LOG_WARN("cannot configure conditioning cache persistence: %s", svr_params.conditioning_cache_dir.c_str());
+        }
+    }
     try {
         configure_server_file_access(models, svr_params, ctx_params);
     } catch (const std::exception& error) {

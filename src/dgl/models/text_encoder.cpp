@@ -56,6 +56,14 @@ namespace sd::dgl::models {
         conditioning_cache_->set_capacity(capacity);
     }
 
+    ConditioningCache* TextEncoder::conditioning_cache() {
+        return conditioning_cache_.get();
+    }
+
+    void TextEncoder::configure_conditioning_cache(const std::string& directory, const std::string& scope) {
+        conditioning_cache_->configure_persistence(directory, scope);
+    }
+
     SDCondition TextEncoder::get_learned_condition(const ConditionerParams& params) {
         if (params.raw && params.system_prompt)
             throw std::runtime_error("raw prompt encoding cannot be combined with system");

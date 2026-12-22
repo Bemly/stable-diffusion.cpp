@@ -1,7 +1,9 @@
 #include "dgl/model_value.h"
 
+#include <chrono>
 #include <type_traits>
 
+#include "conditioning/conditioning_cache.h"
 #include "context.h"
 #include "dgl/models/audio_encoder.h"
 #include "dgl/models/audio_vae.h"
@@ -63,6 +65,73 @@ namespace sd::dgl {
     void set_conditioning_cache_size(const Value& value, size_t capacity) {
         if (value.type().kind == Kind::TextEncoder)
             value.as<models::TextEncoder>()->set_conditioning_cache_size(capacity);
+    }
+
+    // TOSH-PORT: conditioning-cache inspection/persistence for sd-server.
+    void configure_conditioning_cache(const Value& value, const std::string& directory,
+                                      const std::pair<std::string, std::string>& identity) {
+        if (value.type().kind != Kind::TextEncoder)
+            return;
+        if (directory.empty())
+            return;
+        std::string scope = identity.first;
+        if (value.model_source) {
+            scope += "|" + value.model_source->key + "|" + value.model_source->revision;
+        }
+        value.as<models::TextEncoder>()->configure_conditioning_cache(directory, scope);
+    }
+
+    std::string conditioning_cache_json(const Value& value) {
+        if (value.type().kind != Kind::TextEncoder)
+            return {};
+        auto* cache = value.as<models::TextEncoder>()->conditioning_cache();
+        if (cache == nullptr)
+            return {};
+        nlohmann::ordered_json root;
+        root["capacity"]          = cache->capacity();
+        root["size"]              = cache->size();
+        root["storage_scope_id"]  = cache->storage_scope_id();
+        root["text_encoder"]      = value.model_source ? value.model_source->key : std::string();
+        root["diffusion_model"]   = std::string();
+        root["tokenizer"]         = std::string();
+        root["loras"]             = nlohmann::ordered_json::array();
+        root["entries"]           = nlohmann::ordered_json::array();
+        for (const auto& entry : cache->list()) {
+            nlohmann::ordered_json item;
+            item["id"]              = entry.id;
+            item["prompt"]          = entry.prompt;
+            item["width"]           = entry.width;
+            item["height"]          = entry.height;
+            item["clip_skip"]       = entry.clip_skip;
+            item["zero_out_masked"] = entry.zero_out_masked;
+            item["created_at"]      = entry.created_at_unix;
+            item["age_seconds"]     = entry.age_seconds;
+            root["entries"].push_back(std::move(item));
+        }
+        return root.dump();
+    }
+
+    int conditioning_cache_erase(const Value& value, const std::string& id) {
+        if (value.type().kind != Kind::TextEncoder)
+            return 0;
+        auto* cache = value.as<models::TextEncoder>()->conditioning_cache();
+        return cache != nullptr && cache->erase_id(id) ? 1 : 0;
+    }
+
+    int conditioning_cache_purge_older_than(const Value& value, int64_t max_age_seconds) {
+        if (value.type().kind != Kind::TextEncoder || max_age_seconds < 0)
+            return 0;
+        auto* cache = value.as<models::TextEncoder>()->conditioning_cache();
+        if (cache == nullptr)
+            return 0;
+        return static_cast<int>(cache->purge_older_than(std::chrono::seconds(max_age_seconds)));
+    }
+
+    void conditioning_cache_clear(const Value& value) {
+        if (value.type().kind != Kind::TextEncoder)
+            return;
+        if (auto* cache = value.as<models::TextEncoder>()->conditioning_cache())
+            cache->clear();
     }
 
     Value build_model_variant(Context& context, const Value& base, const std::shared_ptr<const models::LoraConfig>& loras) {

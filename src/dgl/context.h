@@ -54,6 +54,11 @@ namespace sd::dgl {
         bool evict_idle_resource();
         void prune_expired_resources();
         void unload_models();
+        // TOSH-PORT: conditioning-cache inspection (sd-server /sdcpp/v1/conditioning-cache).
+        std::string conditioning_cache_json();
+        int conditioning_cache_erase(const std::string& id);
+        int conditioning_cache_purge_older_than(int64_t max_age_seconds);
+        void conditioning_cache_clear();
 
         sd::ParallelExecutor* tensor_executor() const { return model_execution_.tensor_executor.get(); }
         bool auto_fit() const { return auto_fit_; }
@@ -73,6 +78,7 @@ namespace sd::dgl {
         models::ModelExecutionOptions model_execution_;
         SDBackendAssignment linear_type_;
         size_t conditioning_cache_size_;
+        std::string conditioning_cache_dir_;
         void set_model_execution_option(const std::string& key, const std::string& value);
     };
 

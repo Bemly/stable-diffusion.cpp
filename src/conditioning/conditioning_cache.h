@@ -92,14 +92,11 @@ class ConditioningCache {
     }
 
     static bool same_params(const ConditionerParams& a, const ConditionerParams& b) {
+        // TOSH-PORT: upstream ConditionerParams has no ref_image_params; the cache key
+        // covers the fields upstream actually exposes.
         const auto fields = [](const ConditionerParams& p) {
-            const auto& r = p.ref_image_params;
             return std::tie(p.text, p.clip_skip, p.width, p.height, p.zero_out_masked,
-                            r.pass_to_vlm, r.pass_to_dit, r.ref_index_mode,
-                            r.force_ref_timestep_zero, r.resize_before_vae, r.vae_input_max_pixels,
-                            r.vlm_resize_mode, r.vlm_min_size, r.vlm_max_size, r.resize_vae_to_target,
-                            r.resize_single_ref_to_target, r.vae_size_buckets, r.vae_center_crop,
-                            r.vlm_use_vae_input, r.ref_image_size);
+                            p.system_prompt, p.raw);
         };
         if (fields(a) != fields(b) ||
             (a.prompt_input == nullptr) != (b.prompt_input == nullptr) ||

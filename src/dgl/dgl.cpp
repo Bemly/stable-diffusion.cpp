@@ -181,6 +181,46 @@ bool sd_dgl_ctx_set(sd_dgl_ctx_t* ctx, const char* key, const char* value) {
            }) == SD_STATUS_OK;
 }
 
+char* sd_dgl_ctx_conditioning_cache_json(sd_dgl_ctx_t* ctx) {
+    char* out = nullptr;
+    api_call([&] {
+        auto lock = lock_idle(ctx);
+        const auto json = ctx->conditioning_cache_json();
+        out = static_cast<char*>(std::malloc(json.size() + 1));
+        if (out == nullptr)
+            throw Error(SD_STATUS_OUT_OF_MEMORY, "out of memory");
+        std::memcpy(out, json.c_str(), json.size() + 1);
+    });
+    return out;
+}
+
+void sd_dgl_ctx_conditioning_cache_clear(sd_dgl_ctx_t* ctx) {
+    api_call([&] {
+        auto lock = lock_idle(ctx);
+        ctx->conditioning_cache_clear();
+    });
+}
+
+int sd_dgl_ctx_conditioning_cache_erase(sd_dgl_ctx_t* ctx, const char* id) {
+    int erased = 0;
+    api_call([&] {
+        if (id == nullptr || id[0] == '\0')
+            throw Error(SD_STATUS_INVALID_ARGUMENT, "id is required");
+        auto lock = lock_idle(ctx);
+        erased    = ctx->conditioning_cache_erase(id);
+    });
+    return erased;
+}
+
+int sd_dgl_ctx_conditioning_cache_purge_older_than(sd_dgl_ctx_t* ctx, int64_t max_age_seconds) {
+    int removed = 0;
+    api_call([&] {
+        auto lock = lock_idle(ctx);
+        removed   = ctx->conditioning_cache_purge_older_than(max_age_seconds);
+    });
+    return removed;
+}
+
 sd_status_t sd_dgl_ctx_unload_models(sd_dgl_ctx_t* ctx) {
     return api_call([&] {
         auto lock = lock_idle(ctx);

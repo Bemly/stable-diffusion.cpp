@@ -405,6 +405,24 @@ SD_API void sd_dgl_ctx_free(sd_dgl_ctx_t* ctx);
 // Threading, placement and weight-loading options invalidate cached models when changed.
 SD_API bool sd_dgl_ctx_set(sd_dgl_ctx_t* ctx, const char* key, const char* value);
 
+// TOSH-PORT: legacy-API conditioning cache surface (sd-server compatibility).
+// capacity < 0 keeps the current limit; directory may be NULL/empty to disable persistence.
+SD_API bool sd_ctx_set_conditioning_cache(sd_ctx_t* sd_ctx, int capacity, const char* directory);
+// Returns a malloc'd UTF-8 JSON snapshot of the text-conditioning cache (free() it), or NULL.
+SD_API char* sd_conditioning_cache_to_json(const sd_ctx_t* sd_ctx);
+SD_API void sd_conditioning_cache_clear(sd_ctx_t* sd_ctx);
+SD_API bool sd_conditioning_cache_erase(sd_ctx_t* sd_ctx, const char* id);
+SD_API int sd_conditioning_cache_purge_older_than(sd_ctx_t* sd_ctx, int64_t max_age_seconds);
+
+// TOSH-PORT: text-encoder conditioning cache inspection (sd-server compatibility).
+// Returns a malloc'd UTF-8 JSON object the caller frees with free(); NULL on error.
+SD_API char* sd_dgl_ctx_conditioning_cache_json(sd_dgl_ctx_t* ctx);
+SD_API void sd_dgl_ctx_conditioning_cache_clear(sd_dgl_ctx_t* ctx);
+// Returns 1 when an entry with this id was erased, 0 otherwise.
+SD_API int sd_dgl_ctx_conditioning_cache_erase(sd_dgl_ctx_t* ctx, const char* id);
+// Drops entries older than max_age_seconds; returns the number removed, or 0 on error.
+SD_API int sd_dgl_ctx_conditioning_cache_purge_older_than(sd_dgl_ctx_t* ctx, int64_t max_age_seconds);
+
 // Unloads cached model components and clears idle buffer caches on supported backends.
 // The context keeps its settings and callbacks.
 // Subsequent requests reload components as needed. Returns SD_STATUS_BUSY during execution.

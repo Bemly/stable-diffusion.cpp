@@ -10,7 +10,7 @@
 namespace {
 
 constexpr std::array<char, 8> kMagic{'S', 'D', 'C', 'A', 'C', 'H', 'E', '1'};
-constexpr uint32_t kFormatVersion = 1;
+constexpr uint32_t kFormatVersion = 2;
 constexpr uint32_t kEndianMarker = 0x01020304;
 constexpr uint64_t kMaxFileBytes = 512ULL * 1024 * 1024;
 constexpr uint64_t kMaxElements = kMaxFileBytes / sizeof(float);
@@ -155,63 +155,21 @@ bool read_tensors(std::istream& in, std::vector<sd::Tensor<T>>& tensors) {
 }
 
 bool write_params(std::ostream& out, const ConditionerParams& params) {
-    const auto& r = params.ref_image_params;
-    const int32_t ref_index_mode = static_cast<int32_t>(r.ref_index_mode);
-    const int32_t vlm_resize_mode = static_cast<int32_t>(r.vlm_resize_mode);
-    const int32_t ref_image_size = static_cast<int32_t>(r.ref_image_size);
+    // TOSH-PORT: no ref_image_params upstream; keep the persisted key minimal.
     return write_string(out, params.text) &&
            write_value(out, params.clip_skip) &&
            write_value(out, params.width) &&
            write_value(out, params.height) &&
-           write_bool(out, params.zero_out_masked) &&
-           write_bool(out, r.pass_to_vlm) &&
-           write_bool(out, r.pass_to_dit) &&
-           write_value(out, ref_index_mode) &&
-           write_bool(out, r.force_ref_timestep_zero) &&
-           write_bool(out, r.resize_before_vae) &&
-           write_value(out, r.vae_input_max_pixels) &&
-           write_value(out, vlm_resize_mode) &&
-           write_value(out, r.vlm_min_size) &&
-           write_value(out, r.vlm_max_size) &&
-           write_bool(out, r.resize_vae_to_target) &&
-           write_bool(out, r.resize_single_ref_to_target) &&
-           write_bool(out, r.vae_size_buckets) &&
-           write_bool(out, r.vae_center_crop) &&
-           write_bool(out, r.vlm_use_vae_input) &&
-           write_value(out, ref_image_size);
+           write_bool(out, params.zero_out_masked);
 }
 
 bool read_params(std::istream& in, ConditionerParams& params) {
-    auto& r = params.ref_image_params;
-    int32_t ref_index_mode = 0;
-    int32_t vlm_resize_mode = 0;
-    int32_t ref_image_size = 0;
-    if (!read_string(in, params.text) ||
-        !read_value(in, params.clip_skip) ||
-        !read_value(in, params.width) ||
-        !read_value(in, params.height) ||
-        !read_bool(in, params.zero_out_masked) ||
-        !read_bool(in, r.pass_to_vlm) ||
-        !read_bool(in, r.pass_to_dit) ||
-        !read_value(in, ref_index_mode) ||
-        !read_bool(in, r.force_ref_timestep_zero) ||
-        !read_bool(in, r.resize_before_vae) ||
-        !read_value(in, r.vae_input_max_pixels) ||
-        !read_value(in, vlm_resize_mode) ||
-        !read_value(in, r.vlm_min_size) ||
-        !read_value(in, r.vlm_max_size) ||
-        !read_bool(in, r.resize_vae_to_target) ||
-        !read_bool(in, r.resize_single_ref_to_target) ||
-        !read_bool(in, r.vae_size_buckets) ||
-        !read_bool(in, r.vae_center_crop) ||
-        !read_bool(in, r.vlm_use_vae_input) ||
-        !read_value(in, ref_image_size)) {
-        return false;
-    }
-    r.ref_index_mode = static_cast<Rope::RefIndexMode>(ref_index_mode);
-    r.vlm_resize_mode = static_cast<RefImageResizeMode>(vlm_resize_mode);
-    r.ref_image_size = static_cast<RefImageSizeMode>(ref_image_size);
-    return true;
+    // TOSH-PORT: mirrors write_params (no ref_image_params upstream).
+    return read_string(in, params.text) &&
+           read_value(in, params.clip_skip) &&
+           read_value(in, params.width) &&
+           read_value(in, params.height) &&
+           read_bool(in, params.zero_out_masked);
 }
 
 bool write_condition(std::ostream& out, const SDCondition& c) {
@@ -367,22 +325,6 @@ std::string ConditioningCache::make_id(const ConditionerParams& params) {
     hash_value(hash, params.width);
     hash_value(hash, params.height);
     hash_value(hash, params.zero_out_masked);
-    const auto& r = params.ref_image_params;
-    hash_value(hash, r.pass_to_vlm);
-    hash_value(hash, r.pass_to_dit);
-    hash_value(hash, r.ref_index_mode);
-    hash_value(hash, r.force_ref_timestep_zero);
-    hash_value(hash, r.resize_before_vae);
-    hash_value(hash, r.vae_input_max_pixels);
-    hash_value(hash, r.vlm_resize_mode);
-    hash_value(hash, r.vlm_min_size);
-    hash_value(hash, r.vlm_max_size);
-    hash_value(hash, r.resize_vae_to_target);
-    hash_value(hash, r.resize_single_ref_to_target);
-    hash_value(hash, r.vae_size_buckets);
-    hash_value(hash, r.vae_center_crop);
-    hash_value(hash, r.vlm_use_vae_input);
-    hash_value(hash, r.ref_image_size);
     if (params.ref_images != nullptr) {
         for (const auto& image : *params.ref_images) {
             hash_tensor(hash, image);

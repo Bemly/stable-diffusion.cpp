@@ -27,6 +27,69 @@ namespace sd::dgl {
         models->set_idle_resource_eviction([this] { return evict_idle_resource(); });
     }
 
+    std::string Context::conditioning_cache_json() {
+        std::string merged;
+        size_t capacity = 0;
+        nlohmann::json entries = nlohmann::json::array();
+        std::string scope_id;
+        std::string text_encoder;
+        for (const auto& [_, resource] : resources) {
+            auto cached = resource.value.lock();
+            if (!cached)
+                continue;
+            const auto json = sd::dgl::conditioning_cache_json(*cached);
+            if (json.empty())
+                continue;
+            auto parsed    = nlohmann::json::parse(json, nullptr, false);
+            if (parsed.is_discarded())
+                continue;
+            capacity = std::max(capacity, parsed.value("capacity", size_t{0}));
+            if (scope_id.empty())
+                scope_id = parsed.value("storage_scope_id", std::string());
+            if (text_encoder.empty())
+                text_encoder = parsed.value("text_encoder", std::string());
+            if (parsed.contains("entries") && parsed["entries"].is_array()) {
+                for (const auto& entry : parsed["entries"])
+                    entries.push_back(entry);
+            }
+        }
+        nlohmann::json root;
+        root["capacity"]         = capacity;
+        root["size"]             = entries.size();
+        root["storage_scope_id"] = scope_id;
+        root["text_encoder"]     = text_encoder;
+        root["diffusion_model"]  = std::string();
+        root["tokenizer"]        = std::string();
+        root["loras"]            = nlohmann::json::array();
+        root["entries"]          = std::move(entries);
+        return root.dump();
+    }
+
+    int Context::conditioning_cache_erase(const std::string& id) {
+        int erased = 0;
+        for (const auto& [_, resource] : resources) {
+            if (auto cached = resource.value.lock())
+                erased += sd::dgl::conditioning_cache_erase(*cached, id);
+        }
+        return erased;
+    }
+
+    int Context::conditioning_cache_purge_older_than(int64_t max_age_seconds) {
+        int removed = 0;
+        for (const auto& [_, resource] : resources) {
+            if (auto cached = resource.value.lock())
+                removed += sd::dgl::conditioning_cache_purge_older_than(*cached, max_age_seconds);
+        }
+        return removed;
+    }
+
+    void Context::conditioning_cache_clear() {
+        for (const auto& [_, resource] : resources) {
+            if (auto cached = resource.value.lock())
+                sd::dgl::conditioning_cache_clear(*cached);
+        }
+    }
+
     void Context::prune_expired_resources() {
         for (auto it = resources.begin(); it != resources.end();) {
             if (it->second.value.expired())
@@ -149,6 +212,12 @@ namespace sd::dgl {
         } else if (key == "max_ram") {
             if (!models->set_max_ram(parse_max_ram(value)))
                 throw std::runtime_error(models->host_memory_error());
+        } else if (key == "conditioning_cache_dir") {
+            conditioning_cache_dir_ = value;
+            for (const auto& [_, resource] : resources) {
+                if (auto cached = resource.value.lock())
+                    sd::dgl::configure_conditioning_cache(*cached, conditioning_cache_dir_, _);
+            }
         } else if (key == "conditioning_cache_size") {
             conditioning_cache_size_ = static_cast<size_t>(parse_context_int(key, value, 0, 4096));
             for (const auto& [_, resource] : resources) {
@@ -198,6 +267,8 @@ namespace sd::dgl {
         if (!ModelLoader::dependencies_changed(dependencies, changed) || changed)
             throw std::runtime_error("model sources changed while loading");
         set_conditioning_cache_size(value, conditioning_cache_size_);
+        if (!conditioning_cache_dir_.empty())
+            sd::dgl::configure_conditioning_cache(value, conditioning_cache_dir_, identity);
         resources.insert_or_assign(std::move(identity), Resource{std::move(revision), std::move(lora_revision),
                                                                  Value::Cached(value, keep_resources), std::move(dependencies), last_use});
         return value;

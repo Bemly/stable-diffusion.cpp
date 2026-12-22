@@ -31,6 +31,8 @@ struct SDSvrParams {
     std::string serve_html_path;
     std::string dgl_dir = "dgl";
     bool media_view = true;
+    // TOSH-PORT: ToshLLM compatibility (persisted conditioning cache directory).
+    std::string conditioning_cache_dir;
     std::vector<std::string> model_dirs;
     DGLModelSourceOptions download;
     std::string output_dir;

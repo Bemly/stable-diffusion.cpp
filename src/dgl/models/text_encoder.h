@@ -47,6 +47,9 @@ namespace sd::dgl::models {
         ~TextEncoder() override;
         bool init(TextEncoderLoadParams params);
         void set_conditioning_cache_size(size_t capacity);
+        // TOSH-PORT: sd-server conditioning-cache inspection/persistence.
+        ConditioningCache* conditioning_cache();
+        void configure_conditioning_cache(const std::string& directory, const std::string& scope);
         bool supports_prompt_images() const;
         size_t max_reference_images() const;
         bool supports_multimodal_prompt() const;

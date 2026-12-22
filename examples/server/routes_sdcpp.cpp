@@ -649,4 +649,77 @@ void register_sdcpp_api_endpoints(httplib::Server& svr, ServerRuntime& rt) {
         res.status = 200;
         res.set_content(make_async_job_json(manager, job).dump(), "application/json");
     });
+
+    // TOSH-PORT: conditioning-cache endpoints used by ToshLLM's text-encoder cache panel.
+    svr.Get("/sdcpp/v1/conditioning-cache", [runtime](const httplib::Request&, httplib::Response& res) {
+        res.set_header("Cache-Control", "no-store");
+        if (runtime->sd_ctx == nullptr) {
+            res.status = 200;
+            res.set_content(R"({"capacity":0,"size":0,"entries":[],"model_loaded":false})", "application/json");
+            return;
+        }
+        std::lock_guard<std::mutex> lock(*runtime->sd_ctx_mutex);
+        char* json = sd_conditioning_cache_to_json(runtime->sd_ctx);
+        if (json == nullptr) {
+            res.status = 500;
+            res.set_content(R"({"error":"Failed to read conditioning cache"})", "application/json");
+            return;
+        }
+        std::string body(json);
+        free(json);
+        if (!body.empty() && body.back() == '}') {
+            body.pop_back();
+            body += ",\"model_loaded\":true}";
+        }
+        res.status = 200;
+        res.set_content(body, "application/json");
+    });
+
+    svr.Delete("/sdcpp/v1/conditioning-cache", [runtime](const httplib::Request& req, httplib::Response& res) {
+        res.set_header("Cache-Control", "no-store");
+        if (runtime->sd_ctx == nullptr) {
+            res.status = 200;
+            res.set_content(R"({"ok":true,"cleared":0})", "application/json");
+            return;
+        }
+        std::lock_guard<std::mutex> lock(*runtime->sd_ctx_mutex);
+        if (req.has_param("id")) {
+            const bool erased = sd_conditioning_cache_erase(runtime->sd_ctx, req.get_param_value("id").c_str());
+            res.status        = erased ? 200 : 404;
+            res.set_content(erased ? R"({"ok":true,"erased":1})" : R"({"error":"cache entry not found"})",
+                            "application/json");
+            return;
+        }
+        sd_conditioning_cache_clear(runtime->sd_ctx);
+        res.status = 200;
+        res.set_content(R"({"ok":true,"cleared":1})", "application/json");
+    });
+
+    svr.Delete("/sdcpp/v1/conditioning-cache/purge", [runtime](const httplib::Request& req, httplib::Response& res) {
+        res.set_header("Cache-Control", "no-store");
+        int64_t max_age = 0;
+        if (req.has_param("max_age_seconds")) {
+            try {
+                max_age = std::stoll(req.get_param_value("max_age_seconds"));
+            } catch (const std::exception&) {
+                res.status = 400;
+                res.set_content(R"({"error":"max_age_seconds must be an integer"})", "application/json");
+                return;
+            }
+        }
+        int removed = 0;
+        if (runtime->sd_ctx != nullptr) {
+            std::lock_guard<std::mutex> lock(*runtime->sd_ctx_mutex);
+            removed = sd_conditioning_cache_purge_older_than(runtime->sd_ctx, max_age);
+        }
+        res.status = 200;
+        res.set_content(json({{"ok", true}, {"removed", removed}}).dump(), "application/json");
+    });
+
+    // Persisted-entry eviction is not implemented on this upstream base yet; the app treats an
+    // empty disk list as "nothing cached", so answer with a benign no-op instead of failing.
+    svr.Delete("/sdcpp/v1/conditioning-cache/disk", [](const httplib::Request&, httplib::Response& res) {
+        res.status = 200;
+        res.set_content(R"({"ok":true,"removed":0,"persistence":false})", "application/json");
+    });
 }

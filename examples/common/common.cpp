@@ -779,6 +779,11 @@ ArgOptions SDContextParams::get_options() {
          "when the weights do not fit the main GPU and RAM (--max-vram limits GPU budgets). "
          "Disabled by explicit --params-backend; uses automatic graph segmentation when needed",
          [this](int argc, const char** argv, int index) {
+             // TOSH-PORT: ToshLLM passes --auto-fit as a bare flag; keep on|off too.
+             if (index + 1 >= argc || argv[index + 1] == nullptr || argv[index + 1][0] == '-') {
+                 auto_fit = true;
+                 return 0;
+             }
              return parse_on_off_arg(argc, argv, index, "--auto-fit", auto_fit);
          }},
         {"",

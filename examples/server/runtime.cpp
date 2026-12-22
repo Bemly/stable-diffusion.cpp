@@ -310,6 +310,41 @@ ArgOptions SDSvrParams::get_options() {
              return 1;
          }},
     };
+    // TOSH-PORT: ToshLLM compatibility flags.
+    // --conditioning-cache-dir is honoured (persistence is applied to the context after creation);
+    // the remaining flags drive fork-only engine paths that this upstream base does not implement
+    // yet, so they are accepted (the app must be able to launch sd-server) and logged as inert.
+    options.manual_options.push_back(
+        {"", "--conditioning-cache-dir", "directory for persisted text-conditioning cache entries",
+         [this](int argc, const char** argv, int index) {
+             if (++index >= argc || argv[index][0] == '\0')
+                 return -1;
+             conditioning_cache_dir = argv_to_utf8(index, argv);
+             return 1;
+         }});
+    const auto inert_value_flag = [](const char* name) {
+        return ManualOption{"", name, "accepted for ToshLLM compatibility; not implemented in this base",
+                      [name](int argc, const char** argv, int index) {
+                          if (++index >= argc || argv[index][0] == '\0')
+                              return -1;
+                          LOG_WARN("%s is accepted for compatibility but has no effect in this build", name);
+                          return 0;
+                      }};
+    };
+    const auto inert_bool_flag = [](const char* name) {
+        return ManualOption{"", name, "accepted for ToshLLM compatibility; not implemented in this base",
+                      [name](int, const char**, int) {
+                          LOG_WARN("%s is accepted for compatibility but has no effect in this build", name);
+                          return 0;
+                      }};
+    };
+    for (const char* name : {"--release-te-after-encode", "--keep-te"}) {
+        options.manual_options.push_back(inert_bool_flag(name));
+    }
+    for (const char* name : {"--latent-in", "--latent-out", "--start-at-step", "--end-at-step", "--add-noise"}) {
+        options.manual_options.push_back(inert_value_flag(name));
+    }
+
     download.add_options(options);
     add_log_options(options, log_level);
     return options;
