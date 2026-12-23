@@ -1,6 +1,6 @@
 #import "ggml-metal-device.h"
-#import "ggml-metal-fusion.h"
 #import "ggml-metal-ops.h"
+#import "ggml-metal-fusion.h"
 
 #import "ggml-impl.h"
 #import "ggml-backend-impl.h"
@@ -1495,6 +1495,11 @@ void ggml_metal_device_event_free(ggml_metal_device_t dev, ggml_metal_event_t ev
 
         GGML_UNUSED(dev);
     }
+}
+
+bool ggml_metal_event_query(ggml_metal_event_t ev) {
+    id<MTLSharedEvent> event = ev->obj;
+    return event.signaledValue >= (uint64_t) atomic_load_explicit(&ev->value, memory_order_relaxed);
 }
 
 void ggml_metal_device_event_synchronize(ggml_metal_device_t dev, ggml_metal_event_t ev) {

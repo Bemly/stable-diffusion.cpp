@@ -72,6 +72,11 @@ enum SDVersion {
     VERSION_CHROMA,
     VERSION_P_H3_IMAGE,
     VERSION_MINIMAX_H3_IMAGE,
+    VERSION_RELAY_VSR,
+    VERSION_SEEDVR2,
+    VERSION_KANDINSKY_IMAGESR,
+    VERSION_NUCLEUS_IMAGE,
+    VERSION_IDEOGRAM4_6,
     VERSION_COUNT,
 };
 
@@ -271,10 +276,7 @@ static inline bool sd_version_is_pid(SDVersion version) {
 }
 
 static inline bool sd_version_is_ideogram4(SDVersion version) {
-    if (version == VERSION_IDEOGRAM4) {
-        return true;
-    }
-    return false;
+    return version == VERSION_IDEOGRAM4 || version == VERSION_IDEOGRAM4_6;
 }
 
 static inline bool sd_version_is_sefi_image(SDVersion version) {

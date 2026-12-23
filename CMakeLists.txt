@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.12)
+cmake_minimum_required(VERSION 3.16)
 project("stable-diffusion")
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
@@ -9,14 +9,8 @@ if (NOT XCODE AND NOT MSVC AND NOT CMAKE_BUILD_TYPE)
 endif()
 
 if (MSVC)
-    cmake_host_system_information(RESULT SD_LOGICAL_CORES QUERY NUMBER_OF_LOGICAL_CORES)
-    if (SD_LOGICAL_CORES GREATER 8)
-        math(EXPR SD_DEFAULT_MSVC_MP_COUNT "${SD_LOGICAL_CORES} - 2")
-    elseif (SD_LOGICAL_CORES GREATER 2)
-        math(EXPR SD_DEFAULT_MSVC_MP_COUNT "${SD_LOGICAL_CORES} - 1")
-    else()
-        set(SD_DEFAULT_MSVC_MP_COUNT "${SD_LOGICAL_CORES}")
-    endif()
+    cmake_host_system_information(RESULT SD_PHYSICAL_CORES QUERY NUMBER_OF_PHYSICAL_CORES)
+    set(SD_DEFAULT_MSVC_MP_COUNT "${SD_PHYSICAL_CORES}")
     if (NOT SD_DEFAULT_MSVC_MP_COUNT GREATER 0)
         set(SD_DEFAULT_MSVC_MP_COUNT 1)
     endif()
@@ -24,6 +18,7 @@ if (MSVC)
     if (NOT SD_MSVC_MP_COUNT MATCHES "^[1-9][0-9]*$" OR SD_MSVC_MP_COUNT GREATER 65536)
         message(FATAL_ERROR "SD_MSVC_MP_COUNT must be an integer between 1 and 65536")
     endif()
+    message("-- SD_MSVC_MP_COUNT: ${SD_MSVC_MP_COUNT}")
     add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
     add_compile_definitions(_SILENCE_CXX17_CODECVT_HEADER_DEPRECATION_WARNING)
     # /MP is MSVC-only: icx rejects it outright once offloading is enabled.
@@ -96,9 +91,12 @@ endif()
 # general
 #option(SD_BUILD_TESTS                "sd: build tests"    ${SD_STANDALONE})
 option(SD_BUILD_EXAMPLES             "sd: build examples" ${SD_STANDALONE})
+option(SD_OPENSSL                    "sd: enable OpenSSL support in the CLI and server" ON)
+option(SD_BUILD_BORINGSSL            "sd: build static BoringSSL for OpenSSL-compatible TLS" OFF)
+option(SD_BUILD_PCH                  "sd: use a C++ precompiled header for the library" ON)
 option(SD_WEBP                       "sd: enable WebP image I/O support" ${SD_WEBP_DEFAULT})
 option(SD_USE_SYSTEM_WEBP            "sd: link against system libwebp" OFF)
-option(SD_WEBM                       "sd: enable WebM video output support" ${SD_WEBM_DEFAULT})
+option(SD_WEBM                       "sd: enable WebM video I/O support" ${SD_WEBM_DEFAULT})
 option(SD_USE_SYSTEM_WEBM            "sd: link against system libwebm" OFF)
 option(SD_CUDA                       "sd: cuda backend" OFF)
 option(SD_HIPBLAS                    "sd: rocm backend" OFF)
@@ -127,9 +125,6 @@ endif()
 
 if(SD_METAL)
     if(NOT SD_USE_UPSTREAM_GGML)
-        if(CMAKE_VERSION VERSION_LESS 3.16)
-            message(FATAL_ERROR "SD_METAL with SD_USE_UPSTREAM_GGML=OFF requires CMake 3.16 or later for OBJC and OBJCXX support")
-        endif()
         enable_language(OBJC OBJCXX)
     endif()
     message("-- Use Metal as backend stable-diffusion")
@@ -184,13 +179,21 @@ if(SD_WEBP)
                     "Expected WebP::libwebpmux or WebP::webpmux."
                 )
             endif()
+            if(TARGET WebP::webpdemux)
+                add_library(webpdemux ALIAS WebP::webpdemux)
+            elseif(TARGET WebP::libwebpdemux)
+                add_library(webpdemux ALIAS WebP::libwebpdemux)
+            else()
+                message(FATAL_ERROR "System WebP package must provide WebP::webpdemux or WebP::libwebpdemux.")
+            endif()
         else()
             find_package(PkgConfig REQUIRED)
             pkg_check_modules(WebP REQUIRED IMPORTED_TARGET GLOBAL libwebp)
             pkg_check_modules(WebPMux REQUIRED IMPORTED_TARGET GLOBAL libwebpmux)
-            link_libraries(PkgConfig::WebP)
-            link_libraries(PkgConfig::WebPMux)
+            pkg_check_modules(WebPDemux REQUIRED IMPORTED_TARGET GLOBAL libwebpdemux)
+            add_library(webp ALIAS PkgConfig::WebP)
             add_library(libwebpmux ALIAS PkgConfig::WebPMux)
+            add_library(webpdemux ALIAS PkgConfig::WebPDemux)
         endif()
     endif()
 endif()
@@ -210,7 +213,7 @@ if(SD_WEBM)
             pkg_check_modules(WebM REQUIRED IMPORTED_TARGET GLOBAL libwebm)
         endif()
         if(PkgConfig_FOUND AND WebM_FOUND)
-            link_libraries(PkgConfig::WebM)
+            add_library(webm ALIAS PkgConfig::WebM)
         else()
             find_path(WEBM_INCLUDE_DIR
                 NAMES mkvmuxer/mkvmuxer.h mkvparser/mkvparser.h common/webmids.h
@@ -236,10 +239,23 @@ endif ()
 
 set(SD_LIB stable-diffusion)
 
+file(GLOB SD_API_TEMPLATES CONFIGURE_DEPENDS "src/api/templates/*.dgl")
+set(SD_API_TEMPLATE_CONTENT "#ifndef __SD_API_TEMPLATES_H__\n#define __SD_API_TEMPLATES_H__\n#include <map>\n#include <string>\n#include <string_view>\nnamespace sd::api::templates {\ninline const std::map<std::string, std::string_view> sources = {\n")
+foreach(SD_API_TEMPLATE IN LISTS SD_API_TEMPLATES)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${SD_API_TEMPLATE}")
+    get_filename_component(SD_API_TEMPLATE_NAME "${SD_API_TEMPLATE}" NAME_WE)
+    file(READ "${SD_API_TEMPLATE}" SD_API_TEMPLATE_TEXT)
+    string(APPEND SD_API_TEMPLATE_CONTENT "{\"${SD_API_TEMPLATE_NAME}\", R\"SD_DGL(${SD_API_TEMPLATE_TEXT})SD_DGL\"},\n")
+endforeach()
+string(APPEND SD_API_TEMPLATE_CONTENT "};\n}\n#endif\n")
+file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/api_templates.h" CONTENT "${SD_API_TEMPLATE_CONTENT}")
+
 file(GLOB SD_LIB_SOURCES CONFIGURE_DEPENDS
     "src/*.h"
     "src/*.cpp"
     "src/*.hpp"
+    "src/api/*.h"
+    "src/api/*.cpp"
     "src/conditioning/*.h"
     "src/conditioning/*.cpp"
     "src/conditioning/*.hpp"
@@ -253,11 +269,19 @@ file(GLOB SD_LIB_SOURCES CONFIGURE_DEPENDS
     "src/extensions/*.h"
     "src/extensions/*.cpp"
     "src/extensions/*.hpp"
+    "src/dgl/*.h"
+    "src/dgl/*.cpp"
+    "src/dgl/syntax/*.h"
+    "src/dgl/syntax/*.cpp"
+    "src/dgl/bindings/*.h"
+    "src/dgl/bindings/*.cpp"
+    "src/dgl/models/*.h"
+    "src/dgl/models/*.cpp"
+    "src/dgl/ops/*.h"
+    "src/dgl/ops/*.cpp"
     "src/model/*/*.h"
     "src/model/*/*.cpp"
     "src/model/*/*.hpp"
-    "src/pipeline/*.h"
-    "src/pipeline/*.cpp"
     "src/runtime/*.h"
     "src/runtime/*.cpp"
     "src/runtime/*.hpp"
@@ -267,7 +291,17 @@ file(GLOB SD_LIB_SOURCES CONFIGURE_DEPENDS
     "src/tokenizers/*.cpp"
     "src/tokenizers/vocab/*.h"
     "src/tokenizers/vocab/*.cpp"
+    "src/weights/*.h"
+    "src/weights/*.cpp"
 )
+
+if(CMAKE_GENERATOR MATCHES "^Ninja")
+    # Compile the vocabulary data alongside PCH generation to shorten the build tail.
+    set(SD_VOCAB_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/tokenizers/vocab/vocab.cpp")
+    list(REMOVE_ITEM SD_LIB_SOURCES "${SD_VOCAB_SOURCE}")
+    list(PREPEND SD_LIB_SOURCES "${SD_VOCAB_SOURCE}")
+    set_source_files_properties("${SD_VOCAB_SOURCE}" PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+endif()
 
 find_program(GIT_EXE NAMES git git.exe NO_CMAKE_FIND_ROOT_PATH)
 if(GIT_EXE)
@@ -360,7 +394,18 @@ target_sources(${SD_LIB} PRIVATE $<TARGET_OBJECTS:zip>)
 target_link_libraries(${SD_LIB} PUBLIC ggml)
 find_package(Threads REQUIRED)
 target_link_libraries(${SD_LIB} PRIVATE Threads::Threads)
+if(WIN32)
+    target_link_libraries(${SD_LIB} PRIVATE advapi32)
+endif()
 target_link_libraries(${SD_LIB} PRIVATE onig sd-utf8proc)
+if(SD_WEBP)
+    target_compile_definitions(${SD_LIB} PRIVATE SD_USE_WEBP)
+    target_link_libraries(${SD_LIB} PRIVATE webp webpdemux libwebpmux)
+endif()
+if(SD_WEBM)
+    target_compile_definitions(${SD_LIB} PRIVATE SD_USE_WEBM)
+    target_link_libraries(${SD_LIB} PRIVATE webm)
+endif()
 if (SD_CUDA)
     find_package(CUDAToolkit REQUIRED)
     # Keep the driver stub on downstream link lines when no driver is installed.
@@ -395,15 +440,19 @@ set(SD_BACKEND_REGISTRATIONS)
 if (SD_METAL AND NOT SD_USE_UPSTREAM_GGML)
     add_subdirectory(src/core/metal)
     target_link_libraries(${SD_LIB} PRIVATE "-framework Foundation" "-framework Metal")
-    list(APPEND SD_BACKEND_REGISTRATIONS sd_ggml_register_metal_i8)
+    list(APPEND SD_BACKEND_REGISTRATIONS sd_ggml_register_metal_i8 sd_ggml_register_metal_im2col sd_ggml_register_metal_copy sd_ggml_register_metal_rope)
 endif()
 if (NOT SD_USE_UPSTREAM_GGML AND (SD_CUDA OR SD_HIPBLAS OR SD_MUSA))
     if(SD_HIPBLAS)
         include(cmake/hip.cmake)
     endif()
     add_subdirectory(src/core/cuda)
+    if(SD_HIPBLAS AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        set_property(SOURCE src/weights/weight_transfer.cpp APPEND PROPERTY COMPILE_DEFINITIONS SD_HIP_HOST_UPLOAD)
+    endif()
     foreach(VENDOR CUDA HIP MUSA)
         if(SD_${VENDOR} OR (VENDOR STREQUAL "HIP" AND SD_HIPBLAS))
+            set_property(SOURCE src/model/vae/vae_tiling.cpp APPEND PROPERTY COMPILE_DEFINITIONS SD_USE_${VENDOR})
             string(TOLOWER "${VENDOR}" NAMESPACE)
             list(APPEND SD_BACKEND_REGISTRATIONS "sd_${NAMESPACE}::register_extensions")
         endif()
@@ -411,7 +460,9 @@ if (NOT SD_USE_UPSTREAM_GGML AND (SD_CUDA OR SD_HIPBLAS OR SD_MUSA))
 endif()
 if (SD_VULKAN AND NOT SD_USE_UPSTREAM_GGML)
     add_subdirectory(src/core/vulkan)
-    list(APPEND SD_BACKEND_REGISTRATIONS sd_ggml_register_vulkan_rope sd_ggml_register_vulkan_i8 sd_ggml_register_vulkan_modulate sd_ggml_register_vulkan_rms_affine)
+    set_property(SOURCE src/core/ggml_extensions.cpp APPEND PROPERTY COMPILE_DEFINITIONS SD_USE_VULKAN)
+    set_property(SOURCE src/model/vae/vae_tiling.cpp APPEND PROPERTY COMPILE_DEFINITIONS SD_USE_VULKAN)
+    list(APPEND SD_BACKEND_REGISTRATIONS sd_ggml_register_vulkan_rope sd_ggml_register_vulkan_i8 sd_ggml_register_vulkan_bf16 sd_ggml_register_vulkan_modulate sd_ggml_register_vulkan_rms_affine sd_ggml_register_vulkan_vae)
 endif()
 if(SD_BACKEND_REGISTRATIONS)
     string(REPLACE ";" ",\n    " SD_BACKEND_REGISTRATIONS "${SD_BACKEND_REGISTRATIONS}")
@@ -428,23 +479,30 @@ if (SD_HIPBLAS)
     endif()
 endif()
 target_include_directories(${SD_LIB} PUBLIC include)
-target_include_directories(${SD_LIB} PRIVATE src src/core)
+target_include_directories(${SD_LIB} PRIVATE src src/core "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_include_directories(${SD_LIB} PUBLIC thirdparty)
 target_compile_features(${SD_LIB} PUBLIC c_std_11 cxx_std_17)
+# oneAPI 2025.x cannot bundle precompiled headers when -fsycl is enabled.
+if(SD_BUILD_PCH AND NOT SD_SYCL)
+    set(SD_PCH_HEADERS ${SD_LIB_SOURCES})
+    list(FILTER SD_PCH_HEADERS INCLUDE REGEX "[.]hpp$")
+    list(FILTER SD_PCH_HEADERS EXCLUDE REGEX "/tokenizers/vocab/")
+    list(TRANSFORM SD_PCH_HEADERS PREPEND "$<$<COMPILE_LANGUAGE:CXX>:")
+    list(TRANSFORM SD_PCH_HEADERS APPEND ">")
+    target_precompile_headers(${SD_LIB} PRIVATE
+        "$<$<COMPILE_LANGUAGE:CXX>:<json.hpp$<ANGLE-R>>"
+        ${SD_PCH_HEADERS})
+endif()
+set_target_properties(${SD_LIB} PROPERTIES
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON)
 
 
 if (SD_BUILD_EXAMPLES)
     add_subdirectory(examples)
 endif()
 
-option(SD_BUILD_CONDITIONING_CACHE_TESTS "Build conditioning-cache persistence tests" OFF)
-if (SD_BUILD_CONDITIONING_CACHE_TESTS)
-    enable_testing()
-    add_executable(sd-conditioning-cache-tests tests/conditioning_cache_test.cpp)
-    target_include_directories(sd-conditioning-cache-tests PRIVATE src src/core)
-    target_link_libraries(sd-conditioning-cache-tests PRIVATE stable-diffusion)
-    add_test(NAME sd-conditioning-cache-tests COMMAND sd-conditioning-cache-tests)
-endif()
+
 
 
 #
@@ -462,12 +520,9 @@ set(SD_INCLUDE_INSTALL_DIR ${CMAKE_INSTALL_INCLUDEDIR} CACHE PATH "Location of h
 set(SD_LIB_INSTALL_DIR     ${CMAKE_INSTALL_LIBDIR}     CACHE PATH "Location of library files")
 set(SD_BIN_INSTALL_DIR     ${CMAKE_INSTALL_BINDIR}     CACHE PATH "Location of binary  files")
 
-set(SD_PUBLIC_HEADERS
-    ${CMAKE_CURRENT_SOURCE_DIR}/include/stable-diffusion.h)
-
 set_target_properties(${SD_LIB}
     PROPERTIES
-        PUBLIC_HEADER "${SD_PUBLIC_HEADERS}")
+        PUBLIC_HEADER "${CMAKE_CURRENT_SOURCE_DIR}/include/stable-diffusion.h")
 
 
 install(TARGETS ${SD_LIB}

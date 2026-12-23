@@ -66,14 +66,6 @@ static void clear_model_paths(SDContextParams& params) {
     }
 }
 
-bool component_paths_match(const SDContextParams& a, const SDContextParams& b) {
-    for (const auto& slot : k_model_slots) {
-        if ((a.*slot.field) != (b.*slot.field))
-            return false;
-    }
-    return true;
-}
-
 std::string model_path_key(const fs::path& path) {
 #ifdef _WIN32
     const auto value = path.generic_wstring();
@@ -117,6 +109,14 @@ ModelRoot make_model_root(const fs::path& path, bool primary) {
     id << '@' << std::hex << std::setfill('0') << std::setw(16) << hash;
     root.id    = id.str();
     root.label = root.path.filename().u8string() + " [" + root.id.substr(1, 8) + "]";
+    // Keep ".." components: collapsing them lexically changes the target when
+    // an earlier component is a symlink.
+    fs::path script_path;
+    for (const auto& part : path) {
+        if (!part.empty() && part != ".")
+            script_path /= part;
+    }
+    root.script_path = script_path.empty() ? "." : script_path.generic_u8string();
     return root;
 }
 
@@ -132,6 +132,56 @@ std::vector<ModelRoot> get_model_roots(const SDSvrParams& params) {
     return roots;
 }
 
+static void add_startup_index_shards(ServerFileAccess& policy, const fs::path& index_path) {
+    std::error_code error;
+    if (!fs::is_regular_file(index_path, error) || error)
+        return;
+    std::ifstream file(index_path);
+    const auto index  = json::parse(file, nullptr, false);
+    const auto shards = index.find("weight_map");
+    if (shards == index.end() || !shards->is_object())
+        return;
+    const auto root = fs::weakly_canonical(index_path.parent_path());
+    for (const auto& entry : *shards) {
+        if (!entry.is_string())
+            continue;
+        const auto path = fs::weakly_canonical((index_path.parent_path() / fs::u8path(entry.get_ref<const std::string&>())).lexically_normal(), error);
+        if (!error && model_path_inside(root, path))
+            policy.configured_files.insert(model_path_key(path));
+    }
+}
+
+void add_startup_model_sources(ServerFileAccess& policy, const SDContextParams& config) {
+    for (const auto& slot : k_model_slots) {
+        const auto& source = config.*slot.field;
+        if (source.empty() || slot.field == &SDContextParams::tokenizer)
+            continue;
+        const auto path     = fs::absolute(fs::u8path(source));
+        const auto resolved = fs::weakly_canonical(path);
+        policy.configured_files.insert(model_path_key(resolved));
+        if (fs::is_directory(resolved))
+            policy.model_bundles.push_back(resolved);
+        else if (path.extension() == ".json")
+            add_startup_index_shards(policy, path);
+    }
+
+    auto add_tokenizer = [&](const std::string& path) {
+        if (!path.empty())
+            policy.configured_files.insert(model_path_key(fs::weakly_canonical(fs::absolute(fs::u8path(path)))));
+    };
+    if (config.tokenizer.find('=') == std::string::npos) {
+        add_tokenizer(config.tokenizer);
+    } else {
+        std::istringstream assignments(config.tokenizer);
+        std::string assignment;
+        while (std::getline(assignments, assignment, ',')) {
+            const auto equal = assignment.find('=');
+            if (equal != std::string::npos)
+                add_tokenizer(assignment.substr(equal + 1));
+        }
+    }
+}
+
 std::vector<fs::path> model_category_directories(const ModelRoot& root, const std::string& category) {
     std::vector<fs::path> directories;
     if (!fs::exists(root.path))
@@ -140,7 +190,7 @@ std::vector<fs::path> model_category_directories(const ModelRoot& root, const st
         auto name = entry.path().filename().u8string();
         std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return std::tolower(c); });
         if (name == category || (category == "checkpoints" && name == "stable-diffusion") ||
-            (category == "loras" && name == "lora")) {
+            (category == "loras" && name == "lora") || (category == "text_encoders" && name == "clip")) {
             directories.push_back(entry.path());
         }
     }
@@ -193,19 +243,26 @@ static void apply_recipe_defaults(const json& defaults, SDGenerationParams& para
             throw std::runtime_error(std::string(key) + " is out of range");
         }
         if (std::string(key) == "width")
-            params.width = static_cast<int>(value);
+            if (!params.width)
+                params.width = static_cast<int>(value);
         if (std::string(key) == "height")
-            params.height = static_cast<int>(value);
+            if (!params.height)
+                params.height = static_cast<int>(value);
         if (std::string(key) == "steps")
-            params.sample_params.sample_steps = static_cast<int>(value);
+            if (!params.sample_params.sample_steps)
+                params.sample_params.sample_steps = static_cast<int>(value);
         if (field == "shifted_timestep")
-            params.sample_params.shifted_timestep = static_cast<int>(value);
+            if (!params.sample_params.shifted_timestep)
+                params.sample_params.shifted_timestep = static_cast<int>(value);
         if (field == "video_frames")
-            params.video_frames = static_cast<int>(value);
+            if (!params.video_frames)
+                params.video_frames = static_cast<int>(value);
         if (field == "fps")
-            params.fps = static_cast<int>(value);
+            if (!params.fps)
+                params.fps = static_cast<int>(value);
         if (field == "high_noise_steps")
-            params.high_noise_sample_params.sample_steps = static_cast<int>(value);
+            if (!params.high_noise_sample_params.sample_steps)
+                params.high_noise_sample_params.sample_steps = static_cast<int>(value);
     }
     for (const char* key : {"cfg_scale", "strength", "moe_boundary", "img_cfg_scale", "distilled_guidance", "flow_shift", "high_noise_cfg_scale", "high_noise_flow_shift"}) {
         if (!defaults.contains(key)) {
@@ -219,21 +276,29 @@ static void apply_recipe_defaults(const json& defaults, SDGenerationParams& para
             throw std::runtime_error(std::string(key) + " is out of range");
         }
         if (std::string(key) == "strength")
-            params.strength = value;
+            if (!params.strength)
+                params.strength = value;
         if (std::string(key) == "moe_boundary")
-            params.moe_boundary = value;
+            if (!params.moe_boundary)
+                params.moe_boundary = value;
         if (std::string(key) == "cfg_scale")
-            params.sample_params.guidance.txt_cfg = value;
+            if (!params.sample_params.guidance.txt_cfg)
+                params.sample_params.guidance.txt_cfg = value;
         if (std::string(key) == "img_cfg_scale")
-            params.sample_params.guidance.img_cfg = value;
+            if (!params.sample_params.guidance.img_cfg)
+                params.sample_params.guidance.img_cfg = value;
         if (std::string(key) == "distilled_guidance")
-            params.sample_params.guidance.distilled_guidance = value;
+            if (!params.sample_params.guidance.distilled_guidance)
+                params.sample_params.guidance.distilled_guidance = value;
         if (std::string(key) == "flow_shift")
-            params.sample_params.flow_shift = value;
+            if (!params.sample_params.flow_shift && !params.high_noise_sample_params.flow_shift)
+                params.sample_params.flow_shift = value;
         if (std::string(key) == "high_noise_cfg_scale")
-            params.high_noise_sample_params.guidance.txt_cfg = value;
+            if (!params.high_noise_sample_params.guidance.txt_cfg)
+                params.high_noise_sample_params.guidance.txt_cfg = value;
         if (std::string(key) == "high_noise_flow_shift")
-            params.high_noise_sample_params.flow_shift = value;
+            if (!params.sample_params.flow_shift && !params.high_noise_sample_params.flow_shift)
+                params.high_noise_sample_params.flow_shift = value;
     }
     if (defaults.contains("custom_sigmas")) {
         const auto& sigmas = defaults.at("custom_sigmas");
@@ -243,40 +308,28 @@ static void apply_recipe_defaults(const json& defaults, SDGenerationParams& para
             if (!sigma.is_number() || !std::isfinite(sigma.get<float>()) || sigma.get<float>() < 0)
                 throw std::runtime_error("custom_sigmas must contain finite nonnegative numbers");
         }
-        params.custom_sigmas = sigmas.get<std::vector<float>>();
+        if (!params.custom_sigmas)
+            params.custom_sigmas = sigmas.get<std::vector<float>>();
     }
     for (const char* key : {"sampling_method", "high_noise_sampling_method"}) {
         if (!defaults.contains(key))
             continue;
         auto& sample    = std::string(key) == "sampling_method" ? params.sample_params : params.high_noise_sample_params;
         const auto name = defaults.at(key).get<std::string>();
-        bool found      = false;
-        for (int i = 0; i < SAMPLE_METHOD_COUNT; ++i) {
-            if (name == sd_sample_method_name(static_cast<sample_method_t>(i))) {
-                sample.sample_method = static_cast<sample_method_t>(i);
-                found                = true;
-                break;
-            }
-        }
-        if (!found)
+        if (!example_options::contains(example_options::sample_methods, name))
             throw std::runtime_error(std::string("unknown ") + key);
+        if (!sample.sample_method)
+            sample.sample_method = name;
     }
     for (const char* key : {"scheduler", "high_noise_scheduler"}) {
         if (!defaults.contains(key))
             continue;
         auto& sample    = std::string(key) == "scheduler" ? params.sample_params : params.high_noise_sample_params;
         const auto name = defaults.at(key).get<std::string>();
-        bool found      = false;
-        for (int i = 0; i < SCHEDULER_COUNT; ++i) {
-            if (name == sd_scheduler_name(static_cast<scheduler_t>(i)) ||
-                (name == "normal" && i == DISCRETE_SCHEDULER)) {
-                sample.scheduler = static_cast<scheduler_t>(i);
-                found            = true;
-                break;
-            }
-        }
-        if (!found)
+        if (!example_options::contains(example_options::schedulers, name) && name != "normal")
             throw std::runtime_error(std::string("unknown ") + key);
+        if (!params.sample_params.scheduler && !params.high_noise_sample_params.scheduler)
+            sample.scheduler = name;
     }
 }
 
@@ -286,16 +339,20 @@ static void apply_recipe_context(const json& settings, SDContextParams& params) 
         const auto format = settings.at("vae_format").get<std::string>();
         if (format != "auto" && format != "flux" && format != "sd3" && format != "flux2" && format != "wan")
             throw std::runtime_error("unknown vae_format");
-        params.vae_format = format;
+        if (!params.vae_format)
+            params.vae_format = format;
     }
     if (settings.contains("model_args")) {
-        params.model_args = settings.at("model_args").get<std::string>();
+        if (!params.model_args)
+            params.model_args = settings.at("model_args").get<std::string>();
     }
     if (settings.contains("backend")) {
-        params.backend = settings.at("backend").get<std::string>();
+        if (!params.backend)
+            params.backend = settings.at("backend").get<std::string>();
     }
     if (settings.contains("params_backend")) {
-        params.params_backend = settings.at("params_backend").get<std::string>();
+        if (!params.params_backend)
+            params.params_backend = settings.at("params_backend").get<std::string>();
     }
 }
 
@@ -363,29 +420,28 @@ json resolve_recipe_features(const json& recipe) {
         features[name.get<std::string>()] = true;
     for (const auto& name : recipe.value("disabled_features", json::array()))
         features[name.get<std::string>()] = false;
+    for (const char* name : {"ip_adapter", "slg", "shifted_timestep"})
+        features[name] = false;
     return features;
 }
 
 json model_generation_features(const ServerRuntime& runtime) {
-    if (!runtime.sd_ctx || runtime.models->active_recipe.is_null()) {
-        json features = k_recipe_features;
-        for (auto& feature : features)
-            feature = false;
+    const auto& recipe = runtime.models->current_recipe;
+    if (!recipe.is_null()) {
+        auto features          = recipe.at("effective_features");
+        const auto& context    = *runtime.ctx_params;
+        features["high_noise"] = features.at("high_noise").get<bool>() && !context.high_noise_diffusion_model_path.empty();
+        if (recipe.value("source", "") != "command_line") {
+            features["controlnet"]       = features.at("controlnet").get<bool>() && !context.control_net_path.empty();
+            features["preview_tae"]      = features.at("preview_tae").get<bool>() && !context.taesd_path.empty();
+            features["ref_audios"]       = features.at("ref_audios").get<bool>() && (!context.audio_vae_path.empty() || !context.audio_encoder_path.empty());
+            features["ref_video_audios"] = features.at("ref_video_audios").get<bool>() && !context.audio_vae_path.empty();
+        }
         return features;
     }
-    json features = resolve_recipe_features(runtime.models->active_recipe);
-    if (runtime.models->active_recipe.value("source", "") == "command_line")
-        return features;
-    // Optional components only become usable once selected and loaded.
-    features["ip_adapter"]       = features.value("ip_adapter", false) && !runtime.ctx_params->ip_adapter_path.empty();
-    features["controlnet"]       = features.value("controlnet", false) && !runtime.ctx_params->control_net_path.empty();
-    features["high_noise"]       = features.value("high_noise", false) && !runtime.ctx_params->high_noise_diffusion_model_path.empty();
-    features["preview_tae"]      = features.value("preview_tae", false) && !runtime.ctx_params->taesd_path.empty();
-    features["ref_audios"]       = features.value("ref_audios", false) &&
-                                   (!runtime.ctx_params->audio_vae_path.empty() || !runtime.ctx_params->audio_encoder_path.empty());
-    features["ref_video_audios"] = features.value("ref_video_audios", false) && !runtime.ctx_params->audio_vae_path.empty();
-    if (!runtime.ctx_params->pulid_weights_path.empty())
-        features["slg"] = false;
+    json features = k_recipe_features;
+    for (auto& feature : features)
+        feature = false;
     return features;
 }
 
@@ -532,6 +588,28 @@ void refresh_model_catalog(ServerRuntime& runtime) {
     }
 
     std::set<std::string> seen_files;
+    auto scan_category = [&](const ModelRoot& source, const fs::path& directory, const std::string& category) {
+        const auto& root = source.path;
+        for (fs::recursive_directory_iterator it(directory), end; it != end; ++it) {
+            std::error_code path_error;
+            const fs::path canonical = fs::canonical(it->path(), path_error);
+            if (path_error || !model_path_inside(root, canonical)) {
+                it.disable_recursion_pending();
+                report(source.id + "/" + it->path().lexically_relative(root).generic_u8string(),
+                       path_error ? path_error.message() : "path escapes model directory");
+                continue;
+            }
+            if (!it->is_regular_file() || !supported_model_file(it->path(), category) ||
+                !seen_files.insert(category + '\n' + model_path_key(canonical)).second)
+                continue;
+            const auto relative = it->path().lexically_relative(root).generic_u8string();
+            auto id             = source.primary ? relative : source.id + "/" + relative;
+            // A LoRA directory can overlap a model root; keep the existing entry and its ID.
+            if (files.count(id))
+                id = category + ":" + id;
+            files[id] = {category, it->path().lexically_relative(directory).generic_u8string(), relative, source};
+        }
+    };
     for (const auto& source : get_model_roots(*runtime.svr_params)) {
         const auto& root  = source.path;
         auto display_path = [&](const fs::path& path) {
@@ -586,7 +664,8 @@ void refresh_model_catalog(ServerRuntime& runtime) {
             recipes[item.first] = std::move(item.second.front());
         }
 
-        std::set<std::string> categories;
+        // LoRAs are not recipe slots, but DGL forms list them as model inputs.
+        std::set<std::string> categories{"loras"};
         for (const auto& slot : k_model_slots)
             categories.insert(slot.categories.begin(), slot.categories.end());
         for (const auto& category : categories) {
@@ -596,25 +675,23 @@ void refresh_model_catalog(ServerRuntime& runtime) {
                         report(display_path(directory), "category directory escapes model directory");
                         continue;
                     }
-                    for (fs::recursive_directory_iterator it(directory), end; it != end; ++it) {
-                        std::error_code path_error;
-                        const fs::path canonical = fs::canonical(it->path(), path_error);
-                        if (path_error || !model_path_inside(root, canonical)) {
-                            it.disable_recursion_pending();
-                            report(display_path(it->path()), path_error ? path_error.message() : "path escapes model directory");
-                            continue;
-                        }
-                        if (!it->is_regular_file() || !supported_model_file(it->path(), category) ||
-                            !seen_files.insert(model_path_key(canonical)).second)
-                            continue;
-                        const auto relative = it->path().lexically_relative(root).generic_u8string();
-                        const auto id       = source.primary ? relative : source.id + "/" + relative;
-                        files[id]           = {category, it->path().lexically_relative(directory).generic_u8string(), relative, source};
-                    }
+                    scan_category(source, directory, category);
                 }
             } catch (const std::exception& e) {
                 report(source.id + "/" + category, e.what());
             }
+        }
+    }
+    // The LoRA picker reads --lora-model-dir; list the same files for DGL forms.
+    // Read the startup snapshot: model switches replace ctx_params under another lock.
+    const auto& lora_model_dir = models.base_context.lora_model_dir;
+    if (!lora_model_dir.empty()) {
+        const auto source = make_model_root(fs::u8path(lora_model_dir), false);
+        try {
+            if (fs::exists(source.path))
+                scan_category(source, source.path, "loras");
+        } catch (const std::exception& e) {
+            report(source.id + "/loras", e.what());
         }
     }
     std::map<std::pair<std::string, std::string>, size_t> names;
@@ -630,12 +707,21 @@ void refresh_model_catalog(ServerRuntime& runtime) {
     models.catalog_errors = std::move(errors);
 }
 
-json model_status(ServerRuntime& runtime) {
-    std::lock_guard<std::mutex> lock(runtime.models->status_mutex);
-    auto& models = *runtime.models;
-    json status  = models.status;
-    if (status["state"] == "loading" && !status["load_elapsed_seconds"].is_null()) {
-        status["load_elapsed_seconds"] = std::chrono::duration<double>(std::chrono::steady_clock::now() - models.load_started_at).count();
+json model_status(const ServerRuntime& runtime) {
+    const auto& models = *runtime.models;
+    const auto& recipe = models.current_recipe;
+    const bool startup = !recipe.is_null() && recipe.value("source", "") == "command_line";
+    json status        = {{"state", recipe.is_null() ? "empty" : "configured"},
+                          {"recipe", recipe.is_null() || startup ? json(nullptr) : recipe.at("id")},
+                          {"models", models.current_files},
+                          {"error", nullptr},
+                          {"revision", models.revision}};
+    if (startup)
+        status["origin"] = "command_line";
+    if (!recipe.is_null()) {
+        status["runtime_recipe"] = {{"id", "@current"}, {"name", "Current server model"}, {"source", "current"}, {"size_multiple", recipe.value("size_multiple", 8)}, {"slots", json::array()}};
+        if (recipe.contains("video_constraints"))
+            status["runtime_recipe"]["video_constraints"] = recipe.at("video_constraints");
     }
     return status;
 }
@@ -645,29 +731,26 @@ void initialize_server_models(ServerRuntime& runtime) {
     models.base_context = *runtime.ctx_params;
     clear_model_paths(models.base_context);
     models.base_defaults = *runtime.default_gen_params;
-    if (runtime.sd_ctx) {
-        models.status["state"]  = "ready";
-        models.status["origin"] = "command_line";
-        json features           = json::array();
+    if (has_current_model(runtime)) {
+        json features = json::array();
         for (const auto& feature : k_recipe_features)
             features.push_back(feature.first);
-        models.active_recipe = {
+        models.current_recipe = {
             {"id", "@command-line"},
             {"name", "Command-line model (all features)"},
             {"source", "command_line"},
-            {"description", "Uses the loaded command-line model and its generation defaults."},
+            {"description", "Uses the model and generation defaults specified on the command line."},
             {"slots", json::array()},
             {"defaults", json::object()},
             {"size_multiple", 8},
             {"features", features},
         };
-        models.active_recipe["effective_features"] = resolve_recipe_features(models.active_recipe);
-        models.status["runtime_recipe"]            = models.active_recipe;
+        models.current_recipe["effective_features"] = resolve_recipe_features(models.current_recipe);
     }
     refresh_model_catalog(runtime);
 }
 
-void prepare_model_load(ServerRuntime& runtime, json& body, SDContextParams& context, SDGenerationParams& defaults, json* loaded_recipe) {
+ServerModelSelection resolve_model_selection(ServerRuntime& runtime, const json& body, SDMode mode) {
     check_keys(body, {"recipe", "models"});
     const auto recipe_id = body.at("recipe").get<std::string>();
     // `models` is optional; unselected slots may fall back to recipe defaults below.
@@ -679,13 +762,14 @@ void prepare_model_load(ServerRuntime& runtime, json& body, SDContextParams& con
     const auto found = models.recipes.find(recipe_id);
     if (found == models.recipes.end())
         throw std::runtime_error("unknown recipe");
-    const auto& recipe = found->second;
-    if (loaded_recipe)
-        *loaded_recipe = recipe;
-    context  = models.base_context;
-    defaults = models.base_defaults;
+    const auto& recipe         = found->second;
+    const auto recipe_defaults = recipe.value("defaults", json::object());
+    if (mode == VID_GEN && !recipe_defaults.contains("video_frames"))
+        throw std::runtime_error("selected recipe does not support vid_gen: " + recipe_id);
+    auto context  = models.base_context;
+    auto defaults = models.base_defaults;
     apply_recipe_context(recipe.value("context", json::object()), context);
-    apply_recipe_defaults(recipe.value("defaults", json::object()), defaults);
+    apply_recipe_defaults(recipe_defaults, defaults);
     // Recipe-provided default models fill any slot the request did not select.
     // An explicit selection blocks the default for that slot, including an
     // empty string (a deliberate opt-out of the default). The tae/taesd pair
@@ -711,8 +795,7 @@ void prepare_model_load(ServerRuntime& runtime, json& body, SDContextParams& con
                 if (selection.contains(id))
                     throw std::runtime_error("specify only one of tae and taesd");
                 selection[id] = selection.at(alias);
-                // Keep only the declared spelling: equivalent loads must resolve
-                // to an identical selection for the idempotent-load comparison.
+                // Normalize the alias so the same selection reuses the current configuration.
                 selection.erase(alias);
             }
         }
@@ -737,20 +820,6 @@ void prepare_model_load(ServerRuntime& runtime, json& body, SDContextParams& con
         if (!allowed.count(it.key()))
             throw std::runtime_error("unknown model slot: " + it.key());
     }
-    // Omitting an optional slot and sending it as an empty string resolve to
-    // the same context; drop the empty key so equivalent loads compare
-    // identically instead of rebuilding the context. The explicit empty
-    // string already overrode any recipe default during the merge, so its
-    // intent is preserved.
-    for (auto it = selection.begin(); it != selection.end();) {
-        if (!it->is_string() || !it->get<std::string>().empty()) {
-            ++it;
-            continue;
-        }
-        it = selection.erase(it);
-    }
-    // Echo the fully resolved selection (recipe defaults merged in) for status reporting.
-    body["models"] = selection;
     for (const auto& group : recipe.value("required_any", json::array())) {
         if (std::none_of(group.begin(), group.end(), [&](const json& value) {
                 return !selection.value(value.get<std::string>(), std::string()).empty();
@@ -758,6 +827,41 @@ void prepare_model_load(ServerRuntime& runtime, json& body, SDContextParams& con
             throw std::runtime_error("select at least one model from: " + group.dump());
         }
     }
-    if (!context.resolve_and_validate(IMG_GEN))
+    if (!context.resolve(IMG_GEN))
         throw std::runtime_error("invalid model context parameters");
+    auto options = context.to_context_opt();
+    if (!options)
+        throw std::runtime_error(sd_get_last_error());
+    for (auto it = selection.begin(); it != selection.end();) {
+        if (it.value() == "")
+            it = selection.erase(it);
+        else
+            ++it;
+    }
+    return {std::move(context), std::move(defaults), recipe, std::move(selection), std::move(options)};
+}
+
+bool set_current_model(ServerRuntime& runtime, ServerModelSelection&& selection, SDMode mode, std::string& error_message) {
+    auto& models = *runtime.models;
+    std::unique_lock<std::shared_mutex> lock(models.model_mutex);
+    if (models.current_recipe == selection.recipe && models.current_files == selection.files &&
+        std::all_of(std::begin(k_model_slots), std::end(k_model_slots), [&](const ModelSlot& slot) {
+            return runtime.ctx_params->*slot.field == selection.context.*slot.field;
+        })) {
+        if (runtime_supports_generation_mode(runtime, mode))
+            return true;
+        error_message = unsupported_generation_mode_error(mode);
+        return false;
+    }
+    const auto kind = mode == VID_GEN ? SD_RESULT_VIDEO : SD_RESULT_IMAGE;
+    if (sd_ctx_set_model_options_for_generation(runtime.sd_ctx, selection.options.get(), kind) != SD_STATUS_OK) {
+        error_message = sd_get_last_error();
+        return false;
+    }
+    *runtime.ctx_params         = std::move(selection.context);
+    *runtime.default_gen_params = std::move(selection.defaults);
+    models.current_recipe       = std::move(selection.recipe);
+    models.current_files        = std::move(selection.files);
+    ++models.revision;
+    return true;
 }

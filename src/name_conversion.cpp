@@ -1,4 +1,6 @@
+#include <initializer_list>
 #include <map>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -142,6 +144,9 @@ static std::string convert_ming_image_te_name(std::string name) {
     if (name == "llm.query_tokens") {
         name = "llm.query_tokens_dict.16x16";
     }
+    if (name == "connector.query_tokens") {
+        name = "connector.query_tokens_dict.16x16";
+    }
     static const std::vector<std::pair<std::string, std::string>> name_map = {
         {"thinker.", "backbone."},
         {"attention.", "self_attn."},
@@ -153,7 +158,10 @@ static std::string convert_ming_image_te_name(std::string name) {
 }
 
 std::string convert_cond_stage_model_name(std::string name, std::string prefix, SDVersion version) {
-    if (version == VERSION_MING_IMAGE && prefix == "text_encoders." && starts_with(name, "llm.")) {
+    const bool connector = prefix == "text_encoders." && starts_with(name, "connector.");
+    if (connector && version != VERSION_MING_IMAGE)
+        return name;
+    if (version == VERSION_MING_IMAGE && prefix == "text_encoders." && (starts_with(name, "llm.") || connector)) {
         name = convert_ming_image_te_name(name);
     }
 
@@ -225,7 +233,7 @@ std::string convert_cond_stage_model_name(std::string name, std::string prefix, 
     };
     if (contains(name, "t5xxl")) {
         replace_with_name_map(name, t5_name_map);
-    } else if (contains(name, "llm")) {
+    } else if (contains(name, "llm") || connector) {
         if (contains(name, "llm.visual")) {
             replace_with_name_map(name, llm_vision_name_map);
         } else {
@@ -751,6 +759,8 @@ static std::string convert_diffusers_dit_to_original_flux3(std::string name) {
         {".attn.to_k.", ".k_proj."},
         {".attn.to_v.", ".v_proj."},
         {".attn.to_out.0.", ".attn_out."},
+        {".norm.query_norm.weight", ".norm.query_norm.scale"},
+        {".norm.key_norm.weight", ".norm.key_norm.scale"},
         {".ff.linear_in.", ".mlp_in."},
         {".ff.linear_out.", ".mlp_out."},
     };
@@ -943,6 +953,9 @@ std::string convert_diffusers_dit_to_original_krea2(std::string name) {
         {"txt_in.norm.", "txtmlp.0."},
         {"last.norm.weight", "last.norm.scale"},
         {"last.modulation.weight", "last.modulation.lin"},
+        // LoRA suffix conversion adds .weight, but Krea2 registers these parameters directly.
+        {".scale.weight.", ".scale."},
+        {".lin.weight.", ".lin."},
     };
 
     replace_with_prefix_map(name, prefix_map);
@@ -1107,6 +1120,10 @@ std::string convert_diffusers_dit_to_original_minimax_h3(std::string name) {
     static const std::vector<std::pair<std::string, std::string>> prefix_map = {
         {"transformer_blocks.", "blocks."},
         {"token_refiner.refiner_blocks.", "token_refiner.blocks."},
+        {"norm_out.norm.", "final_layer.norm."},
+        {"norm_out.linear.", "final_layer.adaln_proj.linear."},
+        {"proj_out.", "final_layer.video_out."},
+        {"audio_proj_out.", "final_layer.audio_out."},
     };
     static const std::vector<std::pair<std::string, std::string>> name_map = {
         {".attn.to_q.weight", ".attn.qkv_proj.weight"},
@@ -1118,6 +1135,31 @@ std::string convert_diffusers_dit_to_original_minimax_h3(std::string name) {
     };
     replace_with_prefix_map(name, prefix_map);
     replace_with_name_map(name, name_map);
+    return name;
+}
+
+static std::string convert_diffusers_to_original_wan(std::string name) {
+    static const std::vector<std::pair<std::string, std::string>> mappings = {
+        {"condition_embedder.time_embedder.linear_1.", "time_embedding.0."},
+        {"condition_embedder.time_embedder.linear_2.", "time_embedding.2."},
+        {"condition_embedder.time_proj.", "time_projection.1."},
+        {"condition_embedder.text_embedder.linear_1.", "text_embedding.0."},
+        {"condition_embedder.text_embedder.linear_2.", "text_embedding.2."},
+        {"proj_out.", "head.head."},
+        {".norm2.", ".norm3."},
+        {".attn1.", ".self_attn."},
+        {".attn2.", ".cross_attn."},
+        {".to_q.", ".q."},
+        {".to_k.", ".k."},
+        {".to_v.", ".v."},
+        {".to_out.0.", ".o."},
+        {".ffn.net.0.proj.", ".ffn.0."},
+        {".ffn.net.2.", ".ffn.2."},
+        {".scale_shift_table", ".modulation"},
+    };
+    if (name == "scale_shift_table")
+        return "head.modulation";
+    replace_with_name_map(name, mappings);
     return name;
 }
 
@@ -1150,6 +1192,8 @@ std::string convert_diffusion_model_name(std::string name, std::string prefix, S
         name = convert_diffusers_dit_to_original_krea2(name);
     } else if (sd_version_is_pixart(version)) {
         name = convert_diffusers_dit_to_original_pixart(name);
+    } else if (sd_version_is_wan(version)) {
+        name = convert_diffusers_to_original_wan(name);
     } else if (sd_version_is_minimax_h3(version)) {
         name = convert_diffusers_dit_to_original_minimax_h3(name);
     }
@@ -1347,7 +1391,7 @@ std::string convert_diffusers_to_original_wan_vae(std::string name, bool qwen_im
 }
 
 std::string convert_first_stage_model_name(std::string name, std::string prefix, SDVersion version) {
-    if (sd_version_is_hunyuan_video(version) || sd_version_is_mage_flow(version) || sd_version_is_minimax_h3(version)) {
+    if (sd_version_is_hunyuan_video(version) || sd_version_is_mage_flow(version) || sd_version_is_minimax_h3(version) || version == VERSION_SEEDVR2) {
         return name;
     }
     if (sd_version_uses_wan_vae(version)) {
@@ -1482,10 +1526,22 @@ std::string convert_sep_to_dot(std::string name, SDVersion version) {
         "output_proj",
         "token_refiner",
     };
+    if (sd_version_is_anima(version) && (starts_with(name, "te_") || starts_with(name, "te1_"))) {
+        for (const char* token : {"down_proj", "gate_proj", "up_proj", "o_proj", "q_norm", "k_norm",
+                                  "input_layernorm", "post_attention_layernorm", "embed_tokens"}) {
+            protected_tokens.push_back(token);
+        }
+    }
     if (sd_version_is_krea2(version)) {
         protected_tokens.push_back("text_fusion");
         protected_tokens.push_back("layerwise_blocks");
         protected_tokens.push_back("refiner_blocks");
+    }
+    if (sd_version_is_flux3(version)) {
+        for (const char* token : {"content_mode_blocks", "txt_mode_blocks", "image_cond",
+                                  "attn_out", "mlp_in", "mlp_out"}) {
+            protected_tokens.push_back(token);
+        }
     }
 
     // record the positions of underscores that should NOT be replaced
@@ -1629,6 +1685,54 @@ static std::string convert_ip_adapter_name(std::string name, SDVersion version) 
     return name;
 }
 
+static std::string convert_connector_name(std::string name, SDVersion version) {
+    const std::string canonical = "text_encoders.connector.";
+    const std::string source    = "embeddings_connectors.";
+    const bool connector_file   = starts_with(name, source);
+    if (connector_file)
+        name.erase(0, source.size());
+    if (starts_with(name, canonical))
+        return name;
+
+    if (sd_version_is_minimax_h3(version)) {
+        for (const auto* prefix : {"text_encoders.ph3_image_connector.", "text_encoders.llm.text_connector."}) {
+            if (starts_with(name, prefix))
+                return canonical + name.substr(strlen(prefix));
+        }
+        if (connector_file && !starts_with(name, "text_encoders."))
+            return canonical + name;
+    }
+
+    const auto move_modules = [&](std::initializer_list<const char*> modules) {
+        for (const auto* prefix : {"", "model.diffusion_model.", "diffusion_model.", "transformer.", "unet.", "text_encoders.", "text_encoders.llm."}) {
+            for (const auto* module : modules) {
+                const auto from = std::string(prefix) + module + ".";
+                if (starts_with(name, from)) {
+                    name = canonical + name.substr(strlen(prefix));
+                    return;
+                }
+            }
+        }
+    };
+    if (sd_version_is_ltxav(version)) {
+        move_modules({"text_embedding_projection", "video_embeddings_connector", "audio_embeddings_connector",
+                      "caption_projection", "audio_caption_projection"});
+    } else if (sd_version_is_llada_image(version)) {
+        move_modules({"queryformer", "text_projection", "sigvq"});
+    } else if (version == VERSION_MING_IMAGE) {
+        for (const auto* prefix : {"text_encoders.llm.connector.", "connector."}) {
+            if (starts_with(name, prefix))
+                return canonical + name.substr(strlen(prefix));
+        }
+        move_modules({"query_tokens_dict", "proj_in", "proj_out", "proj_directvlm"});
+        for (const auto* prefix : {"text_encoders.llm.", ""}) {
+            if (name == std::string(prefix) + "query_tokens")
+                return canonical + "query_tokens_dict.16x16";
+        }
+    }
+    return name;
+}
+
 std::string convert_tensor_name(std::string name, SDVersion version) {
     if (version == VERSION_ESRGAN) {
         return convert_esrgan_tensor_name(std::move(name));
@@ -1741,19 +1845,11 @@ std::string convert_tensor_name(std::string name, SDVersion version) {
         }
     }
 
-    const std::vector<std::pair<std::string, std::string>> connector_prefix_map = {
-        {"embeddings_connectors.text_encoders.", "text_encoders."},
-        {"embeddings_connectors.", sd_version_is_minimax_h3(version) ? "text_encoders.ph3_image_connector." : ""},
-    };
-    replace_with_prefix_map(name, connector_prefix_map);
-
     std::unordered_map<std::string, std::string> prefix_map = {
         {"diffusion_model.", "model.diffusion_model."},
         {"unet.", "model.diffusion_model."},
         {"transformer.", "model.diffusion_model."},  // dit
         {"vae.", "first_stage_model."},
-        {"text_encoders.llm.text_embedding_projection.", "text_embedding_projection."},
-        {"text_encoders.llm.text_connector.", "text_encoders.ph3_image_connector."},
         {"text_encoder.", "cond_stage_model.transformer."},
         {"te.", "cond_stage_model.transformer."},
         {"text_encoder.2.", "cond_stage_model.1.transformer."},
@@ -1772,6 +1868,12 @@ std::string convert_tensor_name(std::string name, SDVersion version) {
         prefix_map["te1."] = "text_encoders.clip_l.transformer.";
     }
 
+    if (is_lora && sd_version_is_anima(version)) {
+        for (const std::string prefix : {"te.", "te1.", "text_encoder."}) {
+            prefix_map[prefix] = starts_with(name, prefix + "model.") ? "text_encoders.llm." : "text_encoders.llm.model.";
+        }
+    }
+
     if (sd_version_is_unet(version)) {
         prefix_map["clip_l."] = "cond_stage_model.transformer.";
         prefix_map["clip_g."] = "cond_stage_model.1.transformer.";
@@ -1781,6 +1883,68 @@ std::string convert_tensor_name(std::string name, SDVersion version) {
     }
 
     replace_with_prefix_map(name, prefix_map);
+    name = convert_connector_name(std::move(name), version);
+
+    if (sd_version_is_ltxav(version)) {
+        static const std::unordered_set<std::string> blocks{
+            "patchify_proj",
+            "audio_patchify_proj",
+            "adaln_single",
+            "audio_adaln_single",
+            "prompt_adaln_single",
+            "audio_prompt_adaln_single",
+            "av_ca_video_scale_shift_adaln_single",
+            "av_ca_a2v_gate_adaln_single",
+            "av_ca_audio_scale_shift_adaln_single",
+            "av_ca_v2a_gate_adaln_single",
+            "transformer_blocks",
+            "norm_out",
+            "proj_out",
+            "audio_norm_out",
+            "audio_proj_out",
+            "scale_shift_table",
+            "audio_scale_shift_table",
+            "keyframes_abs_pos_embedding",
+        };
+        if (blocks.count(name.substr(0, name.find('.'))))
+            name = "model.diffusion_model." + name;
+    }
+
+    if (version == VERSION_HIDREAM_O1 || version == VERSION_SENSENOVA_U1_5 ||
+        version == VERSION_SEEDVR2 || version == VERSION_RELAY_VSR) {
+        static const std::vector<std::string> wrappers{
+            "model.diffusion_model.", "diffusion_model.", "diffusion.", "transformer.", "unet."};
+        bool wrapped;
+        do {
+            wrapped = false;
+            for (const auto& prefix : wrappers) {
+                if (starts_with(name, prefix)) {
+                    name.erase(0, prefix.size());
+                    wrapped = true;
+                    break;
+                }
+            }
+        } while (wrapped);
+        if (version == VERSION_SEEDVR2) {
+            if (starts_with(name, "vae."))
+                name = "first_stage_model." + name.substr(4);
+            else if (starts_with(name, "encoder.") || starts_with(name, "decoder."))
+                name = "first_stage_model." + name;
+            else if (!starts_with(name, "first_stage_model."))
+                name = "model.diffusion_model." + name;
+        } else if (version == VERSION_RELAY_VSR) {
+            if (starts_with(name, "first_stage_model."))
+                name = "flash." + name.substr(18);
+            else if (starts_with(name, "condition_encoder.") || starts_with(name, "lr_encoder.") ||
+                     starts_with(name, "backbone.") || starts_with(name, "spatial_head.") ||
+                     starts_with(name, "residual_projection.") || name == "video_type_embedding" || name == "condition_type_embedding")
+                name = "flash." + name;
+            else if (!starts_with(name, "flash.") && !starts_with(name, "wan."))
+                name = "wan." + name;
+            name = convert_relayvsr_tensor_name(std::move(name));
+            return is_lora ? "lora." + name : name;
+        }
+    }
 
     if (version == VERSION_MOSS_IMAGE) {
         const std::string te_prefix = "text_encoders.llm.";
@@ -1799,6 +1963,15 @@ std::string convert_tensor_name(std::string name, SDVersion version) {
                 {"ssm_a", "linear_attn.A"},
             };
             replace_with_name_map(name, qwen35_name_map);
+        }
+    }
+
+    if (version == VERSION_IDEOGRAM4_6) {
+        static const std::set<std::string> blocks{
+            "input_proj", "ref_latent_proj", "llm_cond_norm", "llm_cond_proj", "t_embedding", "adaln_proj",
+            "embed_image_indicator", "reference_latent_indicator", "layers", "final_layer"};
+        if (blocks.count(name.substr(0, name.find('.')))) {
+            name = "model.diffusion_model." + name;
         }
     }
 

@@ -1,7 +1,11 @@
 #ifndef __SD_MODEL_DEFINITION_H__
 #define __SD_MODEL_DEFINITION_H__
 
+#include "core/option_types.h"
+
 #include <limits>
+#include <optional>
+#include <string_view>
 #include "model.h"
 #include "stable-diffusion.h"
 
@@ -14,10 +18,12 @@ namespace sd::model_builders {
 }
 
 struct ModelSamplingPolicy {
-    prediction_t default_prediction       = EPS_PRED;
-    float default_flow_shift              = std::numeric_limits<float>::infinity();
-    sample_method_t default_sample_method = EULER_A_SAMPLE_METHOD;
-    scheduler_t default_scheduler         = DISCRETE_SCHEDULER;
+    prediction_t default_prediction         = EPS_PRED;
+    float default_flow_shift                = std::numeric_limits<float>::infinity();
+    sample_method_t default_sample_method   = EULER_A_SAMPLE_METHOD;
+    scheduler_t default_scheduler           = DISCRETE_SCHEDULER;
+    std::optional<int> default_sample_steps = std::nullopt;
+    std::optional<float> default_txt_cfg    = std::nullopt;
 
     bool probe_v_prediction = false;
 
@@ -34,14 +40,15 @@ struct ModelGeometry {
 struct ModelDefinition {
     SDVersion version = VERSION_COUNT;
     const char* name  = nullptr;
+    const char* id    = nullptr;
     ModelTraits traits;
     ModelSamplingPolicy sampling;
     ModelGeometry geometry;
-    const char* ref_image_preset                                                                                = "default";
     void (*configure_vae)(const sd::model_builders::Context&, const sd::model_builders::VAEOptions&, VAE&)      = nullptr;
     bool (*build)(const sd::model_builders::Context&, const TokenizerConfig&, sd::model_builders::CoreRunners&) = nullptr;
 };
 
 const ModelDefinition* find_model_definition(SDVersion version);
+const ModelDefinition* find_model_definition(std::string_view id);
 
 #endif  // __SD_MODEL_DEFINITION_H__

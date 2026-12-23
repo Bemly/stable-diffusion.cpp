@@ -125,9 +125,9 @@
 #define FC_FLASH_ATTN_EXT_TENSOR       2200
 #define FC_LIGHTNING_INDEXER           2200
 #define FC_MUL_MV_MMA                  2300
-#define FC_FLASH_ATTN_EXT_AMD          2600
 #define FC_TOP_K_MASK                  2400
 #define FC_GROUP_NORM                  2500
+#define FC_FLASH_ATTN_EXT_AMD          2600
 
 // op-specific constants
 #define OP_FLASH_ATTN_EXT_NQPSG 8
@@ -531,7 +531,6 @@ typedef struct {
     int32_t  ne1;
     int16_t  r2;
     int16_t  r3;
-    int32_t  band;  // src1 tiles per band in the tile order, 0 = plain order
 } ggml_metal_kargs_mul_mm;
 
 // tiled mul_mat for devices without simdgroup_matrix (see kernels/mul_mm_amd.metal)

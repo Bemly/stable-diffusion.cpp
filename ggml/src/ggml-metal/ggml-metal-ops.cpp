@@ -2992,25 +2992,7 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
             /*.ne1  =*/ ne1,
             /*.r2   =*/ r2,
             /*.r3   =*/ r3,
-            /*.band =*/ 0,
         };
-
-        const int nr0 = pipeline.nr0;
-        const int nr1 = pipeline.nr1;
-        const int nsg = pipeline.nsg;
-
-        // bands only pay with a last-level cache that holds them; TOSH_MM_BAND_MB sets another
-        // size, 0 the plain order
-        if (!props_dev->has_simdgroup_mm && !props_dev->has_unified_memory &&
-            (strstr(props_dev->desc, "RX 6") || strstr(props_dev->desc, "W6"))) {
-            static const int64_t band_bytes = (int64_t) (getenv("TOSH_MM_BAND_MB") ? atoi(getenv("TOSH_MM_BAND_MB")) : 16) << 20;
-            const int64_t tile_bytes = (int64_t) nr1*nb11;
-            const int64_t ntx = (ne11 + nr1 - 1)/nr1;
-            if (band_bytes > 0 && tile_bytes > 0) {
-                const int64_t band = std::max<int64_t>(1, band_bytes/tile_bytes);
-                args.band = band < ntx ? (int32_t) band : 0;
-            }
-        }
 
         ggml_metal_encoder_set_pipeline(enc, pipeline);
         ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
@@ -3021,6 +3003,10 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
         const size_t smem = pipeline.smem;
 
         ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
+
+        const int nr0 = pipeline.nr0;
+        const int nr1 = pipeline.nr1;
+        const int nsg = pipeline.nsg;
 
         ggml_metal_encoder_dispatch_threadgroups(enc, ((ne11 + nr1 - 1) / nr1), ((ne01 + nr0 - 1) / nr0), ne12 * ne13, 32, nsg, 1);
     } else {
@@ -3648,10 +3634,8 @@ size_t ggml_metal_op_flash_attn_ext_extra_idx(const ggml_tensor * op) {
     return GGML_PAD(sizeof(int32_t)*(size_t) n_kv_max_padded*ne31*ne32*ne33, 16);
 }
 
-// ── FA-RDNA2: self-written FLASH_ATTN_EXT kernels for AMD dGPUs without
-// simdgroup_mm (decode vec + prefill tile). Ported from llama.cpp-metal-exact.
-
-// Master switch GGML_METAL_FA_AMD (default on, =0 opts out), as in llama.cpp-spec and audio.cpp.
+// size of the contiguous F16 buffers holding the K/V rows referenced by the kv_rows lists
+// the attention over these buffers is a standard dense op (no per-tile gather in the main kernel)
 static bool ggml_metal_fa_amd_enabled(void) {
     static int cached = -1;
     if (cached < 0) {
@@ -3958,6 +3942,7 @@ static int ggml_metal_op_flash_attn_ext_amd(ggml_metal_op_t ctx, int idx, float 
 
 // size of the contiguous F16 buffers holding the K/V rows referenced by the kv_rows lists
 // the attention over these buffers is a standard dense op (no per-tile gather in the main kernel)
+
 size_t ggml_metal_op_flash_attn_ext_extra_rows(const ggml_tensor * op) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
 
@@ -3969,7 +3954,6 @@ size_t ggml_metal_op_flash_attn_ext_extra_rows(const ggml_tensor * op) {
 
     GGML_TENSOR_LOCALS( int32_t, ne1, op->src[1], ne);
     GGML_TENSOR_LOCALS( int32_t, ne2, op->src[2], ne);
-
     const int64_t n_rows   = kv_rows->ne[0];
     const int64_t n_slices = kv_rows->ne[1];
 
@@ -3984,6 +3968,7 @@ size_t ggml_metal_op_flash_attn_ext_extra_rows(const ggml_tensor * op) {
 
 int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
+
     // FA-RDNA2: self-written kernels take over when gates pass (GGML_METAL_FA_AMD=0 opts out)
     if (ggml_metal_op_flash_attn_ext_amd_supported(op) &&
         ggml_metal_op_flash_attn_ext_amd_align_ok(op)) {
@@ -3991,7 +3976,6 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         memcpy(&scale, ((const int32_t *) op->op_params) + 0, sizeof(scale));
         return ggml_metal_op_flash_attn_ext_amd(ctx, idx, scale);
     }
-
 
     ggml_metal_library_t lib = ctx->lib;
     ggml_metal_encoder_t enc = ctx->enc;

@@ -37,7 +37,6 @@ set(METALLIB_KERNELS_FA_SHARED
 )
 
 set(METALLIB_KERNEL_SOURCES
-    kernels/fa_amd.metal
     kernels/fa_aux.metal
     kernels/fa_f16.metal
     kernels/fa_f32.metal
@@ -48,6 +47,7 @@ set(METALLIB_KERNEL_SOURCES
     kernels/fa_q8_0.metal
     kernels/fa_tensor.metal
     kernels/fa_vec_f16.metal
+    kernels/fa_amd.metal
     kernels/fa_vec_f32.metal
     kernels/fa_vec_q4_0.metal
     kernels/fa_vec_q4_1.metal

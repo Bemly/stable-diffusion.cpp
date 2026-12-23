@@ -257,7 +257,7 @@ namespace MageVAE {
             q      = to_patches(ctx, q);
             k      = to_patches(ctx, k);
             v      = to_patches(ctx, v);
-            h      = ggml_ext_attention_ext(ctx, q, k, v, 1, nullptr, false, ctx->flash_attn_enabled);
+            h      = ggml_ext_attention_ext(ctx, q, k, v, 1, nullptr, false, ctx->attn_type);
             h      = from_patches(ctx, h, np, batch, hp, wp);
             if (pad_h > 0) {
                 h = ggml_ext_slice(ctx, h, 1, 0, height);
@@ -443,7 +443,8 @@ namespace MageVAE {
                       const std::string& prefix,
                       std::shared_ptr<RunnerWeightManager> weight_manager = nullptr)
             : VAE(VERSION_MAGE_FLOW, backend, prefix, weight_manager) {
-            model = MageVAEModel();
+            tile_decoder = TileDecoder::Image;
+            model        = MageVAEModel();
             model.init(params_ctx, tensor_storage_map, prefix);
             dct_vec.resize(64 * PATCH_SIZE * PATCH_SIZE);
             constexpr float pi = 3.14159265358979323846f;
@@ -474,9 +475,8 @@ namespace MageVAE {
             model.get_param_tensors(tensors, weight_prefix);
         }
 
-        ggml_cgraph* build_graph(const sd::Tensor<float>& input_tensor, bool decode_graph) {
+        ggml_cgraph* build_graph(ggml_tensor* input, bool decode_graph) override {
             ggml_cgraph* gf  = new_graph_custom(MAGE_VAE_GRAPH_SIZE);
-            auto input       = make_input(input_tensor);
             auto runner_ctx  = get_context();
             ggml_tensor* dct = nullptr;
             if (decode_graph) {
@@ -492,7 +492,7 @@ namespace MageVAE {
                                    const sd::Tensor<float>& input,
                                    bool decode_graph) override {
             auto get_graph = [&]() -> ggml_cgraph* {
-                return build_graph(input, decode_graph);
+                return build_graph(make_input(input), decode_graph);
             };
             return restore_trailing_singleton_dims(GGMLRunner::compute(get_graph, n_threads, false), input.dim());
         }
@@ -502,9 +502,11 @@ namespace MageVAE {
             return LATENT_CHANNELS * 2;
         }
 
-        sd::Tensor<float> vae_output_to_latents(const sd::Tensor<float>& vae_output, std::shared_ptr<RNG> rng) override {
-            const auto chunks         = sd::ops::chunk(vae_output, 2, 2);
-            const auto& mean          = chunks[0];
+        sd::Tensor<float> vae_output_to_latents(const sd::Tensor<float>& vae_output, std::shared_ptr<RNG> rng, VAEPosterior posterior, bool) override {
+            const auto chunks = sd::ops::chunk(vae_output, 2, 2);
+            const auto& mean  = chunks[0];
+            if (posterior == VAEPosterior::Mode)
+                return mean;
             const auto& logvar        = chunks[1];
             sd::Tensor<float> stddev  = sd::ops::exp(0.5f * sd::ops::clamp(logvar, -20.0f, 10.0f));
             sd::Tensor<float> noise   = sd::Tensor<float>::randn_like(mean, rng);
